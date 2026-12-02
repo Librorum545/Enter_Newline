@@ -707,15 +707,15 @@ assert.equal(textOf(tree).includes('!!'), false, 'every rendered key exists')
 
 // The preset cards, the one-line effective summary, and no extra copy.
 let text = textOf(tree)
-assert.ok(text.includes('当前生效：Enter = 换行 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 排队发送'))
+assert.ok(text.includes('当前生效: Enter = 换行 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 排队发送'))
 assert.ok(text.includes('默认配置'))
-assert.ok(text.includes('热关闭插件，恢复当前DSH设置'))
+assert.ok(text.includes('热关闭插件, 恢复当前DSH设置'))
 assert.ok(text.includes('插件配置'))
-assert.ok(text.includes('用户自定义配置，可在下方逐键调整'))
+assert.ok(text.includes('用户自定义配置, 可在下方逐键调整'))
 assert.equal(text.includes('繁忙时 Enter'), false, 'the busy-Enter paragraph is gone')
 assert.equal(text.includes('「导出」写入当前已保存的方案'), false, 'the export hint is gone')
 assert.equal(text.includes('插话与排队只在智能体运行时不同'), false, 'the long trailing note is gone')
-assert.equal(textOf(tree).includes('输入框锚点：尚未检测到'), true)
+assert.equal(textOf(tree).includes('输入框锚点: 尚未检测到'), true)
 assert.equal(radio(tree, '默认配置').props['aria-checked'], false)
 assert.equal(radio(tree, '插件配置').props['aria-checked'], true)
 
@@ -739,13 +739,13 @@ rows[0].props.onChange({ target: { value: 'steer' } })
 tree = suite.render()
 assert.equal(saveButton(tree).props.disabled, false, 'save is enabled after a change')
 assert.ok(
-  textOf(tree).includes('当前生效：Enter = 换行 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 排队发送'),
+  textOf(tree).includes('当前生效: Enter = 换行 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 排队发送'),
   'the live line keeps describing the saved map',
 )
-assert.ok(textOf(tree).includes('未保存：Enter = 插话发送'), 'the draft line names the edited mapping')
+assert.ok(textOf(tree).includes('未保存: Enter = 插话发送'), 'the draft line names the edited mapping')
 rows[0].props.onChange({ target: { value: 'newline' } })
 tree = suite.render()
-assert.equal(textOf(tree).includes('未保存：'), false, 'reverting the draft drops the draft line')
+assert.equal(textOf(tree).includes('未保存: '), false, 'reverting the draft drops the draft line')
 assert.equal(saveButton(tree).props.disabled, true, 'reverting to the saved map disables save again')
 
 // All-newline is refused on Save, and nothing is persisted.
@@ -766,8 +766,8 @@ button(tree, '保存').props.onClick()
 tree = suite.render()
 assert.ok(statusTexts(tree).includes(dict['status.saved']), 'saved status appears')
 assert.deepEqual(JSON.parse(storage.get(STORAGE_KEY)), { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' })
-assert.ok(textOf(tree).includes('当前生效：Enter = 插话发送 · Ctrl/Cmd+Enter = 排队发送 · Shift+Enter = 换行'))
-assert.equal(textOf(tree).includes('未保存：'), false, 'saving clears the draft line')
+assert.ok(textOf(tree).includes('当前生效: Enter = 插话发送 · Ctrl/Cmd+Enter = 排队发送 · Shift+Enter = 换行'))
+assert.equal(textOf(tree).includes('未保存: '), false, 'saving clears the draft line')
 assert.equal(saveButton(tree).props.disabled, true, 'a saved map disables save again')
 assert.ok(logs.info.some(args => args[1] === 'bindings saved'), 'save logs the new bindings')
 
@@ -786,7 +786,7 @@ assert.equal(storage.get(PRESET_KEY), 'dsh', 'switching preset persists immediat
 tree = suite.render()
 assert.equal(selects(tree).length, 0, 'the plugin-preset selects are hidden')
 assert.equal(button(tree, '保存'), undefined)
-assert.ok(textOf(tree).includes('当前生效：Enter = 排队发送 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 换行'))
+assert.ok(textOf(tree).includes('当前生效: Enter = 排队发送 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 换行'))
 ;({ event } = press(makeComposer()))
 assert.ok(!event.defaultPrevented, 'the default preset takes effect without a save')
 
@@ -799,11 +799,11 @@ assert.deepEqual(selects(tree).map(el => el.props.value), ['steer', 'queue', 'ne
 suite = mountPage({ preset: 'dsh', busyEnter: 'steer' })
 tree = suite.render()
 dict = suite.dict
-assert.ok(textOf(tree).includes('当前生效：Enter = 插话发送 · Ctrl/Cmd+Enter = 排队发送 · Shift+Enter = 换行'))
+assert.ok(textOf(tree).includes('当前生效: Enter = 插话发送 · Ctrl/Cmd+Enter = 排队发送 · Shift+Enter = 换行'))
 suite = mountPage({ preset: 'dsh', busyEnter: undefined })
 tree = suite.render()
 dict = suite.dict
-assert.ok(textOf(tree).includes('当前生效：Enter = 排队发送 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 换行'))
+assert.ok(textOf(tree).includes('当前生效: Enter = 排队发送 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 换行'))
 
 // --- restore the plugin default --------------------------------------------
 suite = mountPage()
@@ -1254,7 +1254,7 @@ assert.deepEqual(
   'the external change is live',
 )
 assert.equal(selects(tree)[0].props.value, 'steer', 'the unsaved draft survives the adoption')
-assert.ok(textOf(tree).includes('未保存：'), 'the draft line still marks the unsaved edit')
+assert.ok(textOf(tree).includes('未保存: '), 'the draft line still marks the unsaved edit')
 
 // The first snapshot may still be loading; the page says so instead of
 // claiming either store.
