@@ -59,10 +59,15 @@
  *    guard. The namespace is found by its schema shape (the row id is a mount
  *    choice), and the switch turns itself off when the observed mode can only
  *    have come from the user editing the side card's page.
+ * 6. Storage. The four fields live in the Host's user settings document under
+ *    this plugin's Loader entry id (declared by index.js as a volatile Config),
+ *    so one profile shares one configuration across the desktop window and
+ *    every browser that opens it. localStorage keeps the same four fields as
+ *    the offline cache and the fallback: it is written on every change, and a
+ *    browser that already had values migrates them into an empty document once
+ *    (see the host settings section). A Host that refuses or never answers
+ *    keeps the browser value and says so on the page instead of claiming a save.
  *
- *    Bindings persist in localStorage (`composer-enter-newline:bindings:v1`)
- *    and the preset in `composer-enter-newline:preset`: a key map belongs to
- *    the browser that presses the keys, not to the shared settings document.
  *    The storage keys, the locale namespace and the slot ids keep their
  *    original `composer-enter-newline` spelling on purpose: they are internal
  *    identities, so renaming them with the package would orphan saved
@@ -96,7 +101,7 @@ window.__ModuleLoader__.load({
     /** The highlight reaches the DOM only through this attribute. */
     const HIGHLIGHT_ATTR = 'aria-activedescendant'
     /** Package version exposed by the diagnostics API (`npm test` keeps it honest). */
-    const VERSION = '1.4.0'
+    const VERSION = '1.5.0'
     /** Mirrors DSH's own `composingUntil = Date.now() + 10`, with a 2ms margin. */
     const COMPOSITION_GRACE_MS = 12
     /** Replayed events, so the capture listener ignores its own dispatches. */
@@ -196,6 +201,7 @@ window.__ModuleLoader__.load({
       console.info(LOG, stored ? 'bindings saved' : 'bindings saved (not persisted)', { ...bindings })
       // The side card's mode is a projection of this map: re-project on change.
       reconcileSideChat()
+      scheduleHostWrite()
       return bindings
     }
 
@@ -225,6 +231,7 @@ window.__ModuleLoader__.load({
       // The default preset means "native everywhere", which the side card also
       // conceals as its own `enter` default.
       reconcileSideChat()
+      scheduleHostWrite()
       return preset
     }
 
@@ -511,6 +518,283 @@ window.__ModuleLoader__.load({
       return () => {
         if (offForm !== null) offForm()
         if (offMirror !== null) offMirror()
+      }
+    }
+
+    // --- host settings (the shared configuration) ---------------------------
+
+    /*
+     * The four fields also live in the Host's user settings document, under
+     * this plugin's Loader entry id, so one profile carries one configuration
+     * into the desktop window and every browser that opens it. localStorage
+     * stays as the offline cache and the fallback: it is written on every
+     * change, so rolling back to an older build, or a Host that never answers,
+     * still finds the last mapping.
+     *
+     * Order of truth: the Host document wins whenever it is served. A local
+     * write applies at once and is written to the Host right after; the Host's
+     * echo confirms it. A refused or unreachable Host keeps the local value and
+     * says so on the page — never a false "Saved".
+     */
+
+    /** Settings namespace: the Loader entry id, not the package name. */
+    const HOST_NS = 'composer-enter-newline'
+    /** One-time migration marker: this browser handed its values to the Host. */
+    const HOST_MIGRATED_KEY = 'composer-enter-newline:host-migrated:v1'
+
+    /** Host form for this plugin's row, once the settings service serves it. */
+    let hostForm = null
+    /** Status the Host last reported: 'loading' | 'ready' | 'unavailable'. */
+    let hostStatus = 'unavailable'
+    /** Host revision of the last accepted snapshot, for diagnostics. */
+    let hostRevision = null
+    /** Writes still crossing the wire: their echo is not authoritative yet. */
+    let hostPending = 0
+    /** The Host refused the last write (schema or revision fence). */
+    let hostRejected = false
+    /** The last write never reached the Host. */
+    let hostOffline = false
+    /** A coalescing Host write is already queued for this task. */
+    let hostWriteQueued = false
+    /** A change was saved before the Host answered; it must reach the document. */
+    let hostLocalDirty = false
+    /** This instance already tried the one-time migration. */
+    let hostMigrationTried = false
+
+    /** The browser's own values at boot, before any Host snapshot overwrote them. */
+    const bootBindings = { ...bindings }
+    const bootPreset = preset
+    const bootHadLocal = hasStored(STORAGE_KEY) || hasStored(PRESET_KEY)
+
+    /**
+     * @param key - a storage key.
+     * @returns whether it holds a value (a default cannot be told from "never saved").
+     */
+    function hasStored(key) {
+      try {
+        return window.localStorage.getItem(key) !== null
+      } catch {
+        return false
+      }
+    }
+
+    /** @returns whether this browser already handed its values to the Host. */
+    function hostMigrated() {
+      return hasStored(HOST_MIGRATED_KEY)
+    }
+
+    /** Record that nothing is left to migrate on this browser. */
+    function markHostMigrated() {
+      persist(HOST_MIGRATED_KEY, '1')
+    }
+
+    /**
+     * Where the live configuration comes from, for the page and diagnostics.
+     * @returns 'synced' | 'local' | 'rejected' | 'offline' | 'unavailable'.
+     */
+    function hostState() {
+      if (hostForm === null || hostStatus === 'unavailable') return 'unavailable'
+      if (hostRejected) return 'rejected'
+      if (hostOffline) return 'offline'
+      return hostStatus === 'ready' ? 'synced' : 'local'
+    }
+
+    /** @returns the Host form's snapshot, or null when the service is absent. */
+    function readHostSnapshot() {
+      if (hostForm === null) return null
+      try {
+        return hostForm.getSnapshot() ?? null
+      } catch {
+        return null
+      }
+    }
+
+    /**
+     * Take one Host snapshot as the live configuration and mirror it into the
+     * browser cache, so the next boot paints before the Host answers.
+     * @param snapshot - a ready snapshot.
+     */
+    function adoptHost(snapshot) {
+      const next = normalizeBindings(snapshot.value)
+      const nextPreset = snapshot.value.preset === 'dsh' ? 'dsh' : 'plugin'
+      const changed = nextPreset !== preset || !sameBindings(next, bindings)
+      bindings = next
+      preset = nextPreset
+      persist(STORAGE_KEY, JSON.stringify(bindings))
+      persist(PRESET_KEY, preset)
+      if (changed) {
+        console.info(LOG, 'Host settings adopted', { preset, bindings: { ...bindings } })
+        reconcileSideChat()
+      }
+      notifyPage()
+    }
+
+    /**
+     * Hand this browser's own values to an empty Host document, once.
+     *
+     * The Host answers with schema defaults until something is stored, so
+     * without this an existing 1.4 configuration would be replaced by
+     * "newline/steer/queue" the first time the document is read. A document
+     * that already carries user fields is never touched: someone configured it
+     * there, and the Host wins.
+     * @param snapshot - a ready snapshot.
+     * @returns whether a migration write was started.
+     */
+    function migrateHost(snapshot) {
+      if (hostMigrationTried || hostMigrated()) return false
+      const user = snapshot.user
+      const overridden = user !== null && typeof user === 'object' && !Array.isArray(user)
+        && Object.keys(user).length > 0
+      if (overridden || !bootHadLocal) {
+        markHostMigrated()
+        return false
+      }
+      hostMigrationTried = true
+      console.info(LOG, 'migrating the browser configuration into the Host settings document', {
+        preset: bootPreset,
+        bindings: { ...bootBindings },
+      })
+      void writeHost({ bindings: bootBindings, preset: bootPreset }).then(accepted => {
+        // Only a Host that actually took the values is done with them: a
+        // refused or offline write retries on the next start instead of
+        // dropping the user's mapping.
+        if (accepted) markHostMigrated()
+      })
+      return true
+    }
+
+    /**
+     * Fold the current Host snapshot into the live state.
+     *
+     * A snapshot that arrives while a write is in flight predates it as often
+     * as not (the answer travels separately from the echo), so it only updates
+     * the reported status; the settlement adopts the result.
+     */
+    function syncHost() {
+      const snapshot = readHostSnapshot()
+      if (snapshot === null) {
+        if (hostForm === null) hostStatus = 'unavailable'
+        notifyPage()
+        return
+      }
+      hostStatus = snapshot.status === 'ready' || snapshot.status === 'loading'
+        ? snapshot.status
+        : 'unavailable'
+      hostRevision = typeof snapshot.revision === 'number' ? snapshot.revision : null
+      if (hostStatus !== 'ready') {
+        notifyPage()
+        return
+      }
+      if (hostPending > 0) {
+        notifyPage()
+        return
+      }
+      // After a refused or unreachable write the local value is deliberately
+      // ahead of the document: adopting the stale snapshot here would silently
+      // undo the change the page just said it saved. The warning stays until a
+      // later write succeeds.
+      if (hostRejected || hostOffline) {
+        notifyPage()
+        return
+      }
+      // A document with no user fields resolves to the schema defaults, so the
+      // migration has to run before that resolution is adopted.
+      if (migrateHost(snapshot)) {
+        notifyPage()
+        return
+      }
+      // A save made before the Host answered outranks the document it has not
+      // reached yet: writing it beats adopting the older value over it.
+      if (hostLocalDirty) {
+        hostLocalDirty = false
+        void writeHost()
+        notifyPage()
+        return
+      }
+      if (snapshot.value === undefined) {
+        notifyPage()
+        return
+      }
+      adoptHost(snapshot)
+    }
+
+    /**
+     * Write the four fields to the Host.
+     * @param settings - the values to write; defaults to the live ones.
+     * @returns whether the Host accepted the write.
+     */
+    async function writeHost({ bindings: map = bindings, preset: wanted = preset } = {}) {
+      if (hostForm === null || hostStatus !== 'ready') return false
+      hostPending += 1
+      try {
+        const accepted = await hostForm.mutate([
+          { op: 'set', path: ['preset'], value: wanted },
+          ...GESTURES.map(gesture => ({ op: 'set', path: [gesture.id], value: map[gesture.id] })),
+        ])
+        hostRejected = accepted === false
+        hostOffline = false
+        return accepted !== false
+      } catch {
+        hostOffline = true
+        hostRejected = false
+        return false
+      } finally {
+        hostPending -= 1
+        syncHost()
+        notifyPage()
+      }
+    }
+
+    /**
+     * Queue one Host write for this task, so a burst of changes (import, which
+     * saves the map and the preset) reaches the document as one mutation. A
+     * change made before the first snapshot arrives is remembered instead of
+     * dropped: the document never saw it, so adoption must not undo it.
+     */
+    function scheduleHostWrite() {
+      if (hostForm === null) return
+      if (hostStatus !== 'ready') {
+        hostLocalDirty = true
+        return
+      }
+      if (hostWriteQueued) return
+      hostWriteQueued = true
+      queueMicrotask(() => {
+        hostWriteQueued = false
+        void writeHost()
+      })
+    }
+
+    /**
+     * Follow this plugin's own settings row.
+     * @param configForms - the settings forms service.
+     * @returns the subscription teardown.
+     */
+    function attachHost(configForms) {
+      let form
+      try {
+        form = configForms.get(HOST_NS)
+      } catch {
+        form = null
+      }
+      if (form === null || form === undefined || typeof form.subscribe !== 'function') return () => {}
+      hostForm = form
+      // A fresh subscription starts from the document as it is now: an earlier
+      // refusal or a pre-answer save says nothing about this one.
+      hostRejected = false
+      hostOffline = false
+      hostLocalDirty = false
+      const off = form.subscribe(syncHost)
+      syncHost()
+      return () => {
+        off()
+        hostForm = null
+        hostStatus = 'unavailable'
+        hostRevision = null
+        hostPending = 0
+        hostWriteQueued = false
+        hostMigrationTried = false
+        notifyPage()
       }
     }
 
@@ -861,6 +1145,7 @@ window.__ModuleLoader__.load({
      */
     function getStatus() {
       const composers = document.querySelectorAll(COMPOSER_SELECTOR).length
+      const host = hostState()
       return {
         plugin: PLUGIN_NAME,
         version: VERSION,
@@ -871,7 +1156,9 @@ window.__ModuleLoader__.load({
         composers,
         lastKey,
         menuBlocks,
-        storage: storageFailed ? 'volatile' : 'local',
+        host,
+        hostRevision,
+        storage: host === 'synced' ? 'host' : storageFailed ? 'volatile' : 'local',
         sideChat: {
           present: sideChatNamespace !== null,
           mode: sideChatMode,
@@ -914,27 +1201,32 @@ window.__ModuleLoader__.load({
         'select.aria': '{key} 按键行为',
         'preset.title': '按键方案',
         'preset.dsh': '默认配置',
-        'preset.dsh.desc': '热关闭插件，恢复当前DSH设置',
+        'preset.dsh.desc': '热关闭插件, 恢复当前DSH设置',
         'preset.plugin': '插件配置',
-        'preset.plugin.desc': '用户自定义配置，可在下方逐键调整',
-        'status.plugin': '当前生效：Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = {shift}',
-        'status.dsh': '当前生效：Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = 换行',
-        'status.draft': '未保存：Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = {shift}（保存后生效）',
-        'anchor.found': '输入框锚点：已检测到',
-        'anchor.missing': '输入框锚点：未检测到（DSH 可能改版，详见控制台）',
-        'anchor.unknown': '输入框锚点：尚未检测到（打开一个会话后回到此页可复查）',
-        'sideChat.title': '侧边对话（dsh-better-sidebar）',
-        'sideChat.missing': '未检测到 dsh-better-sidebar：安装并启用它之后，这里会显示侧边对话的发送键。',
-        'sideChat.loading': '正在读取侧边栏设置…',
-        'sideChat.mode.enter': '侧边对话发送键：Enter 发送 · Shift+Enter 换行',
-        'sideChat.mode.modEnter': '侧边对话发送键：Ctrl/Cmd+Enter 发送 · Enter 与 Shift+Enter 换行',
+        'preset.plugin.desc': '用户自定义配置, 可在下方逐键调整',
+        'status.plugin': '当前生效: Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = {shift}',
+        'status.dsh': '当前生效: Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = 换行',
+        'status.draft': '未保存: Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = {shift} (保存后生效)',
+        'anchor.found': '输入框锚点: 已检测到',
+        'anchor.missing': '输入框锚点: 未检测到 (DSH 可能改版，详见控制台)',
+        'anchor.unknown': '输入框锚点: 尚未检测到 (打开一个会话后回到此页可复查)',
+        'sideChat.title': '侧边对话 (dsh-better-sidebar)',
+        'sideChat.missing': '未检测到 dsh-better-sidebar: 安装并启用它之后, 这里会显示侧边对话的发送键',
+        'sideChat.loading': '正在读取侧边栏设置...',
+        'sideChat.mode.enter': '侧边对话发送键: Enter 发送 · Shift+Enter 换行',
+        'sideChat.mode.modEnter': '侧边对话发送键: Ctrl/Cmd+Enter 发送 · Enter 与 Shift+Enter 换行',
         'sideChat.follow': '跟随本插件的映射',
-        'sideChat.limit': '当前版本的侧边栏插件只支持「发送 / 换行」两态，因此不会修改 Shift+Enter 的行为。',
+        'sideChat.limit': '当前版本的侧边栏插件只支持「发送 / 换行」两态, 因此不会修改 Shift+Enter 的行为',
         'sideChat.synced': '已同步',
-        'sideChat.rejected': '侧边栏拒绝了这次写入，它仍保持原值；下次保存时会重试。',
-        'sideChat.conflict': '侧边栏里被手动改成了别的模式，跟随已自动关闭。',
+        'sideChat.rejected': '侧边栏拒绝了这次写入, 它仍保持原值; 下次保存时会重试',
+        'sideChat.conflict': '侧边栏里被手动改成了别的模式, 跟随已自动关闭',
         'diagnostics.copy': '复制诊断',
-        'storage.volatile': '浏览器存储不可用：当前设置只在本次会话生效。',
+        'storage.volatile': '浏览器存储不可用：当前设置只在本次会话生效',
+        'storage.host': '配置已同步到 Host 设置文档: 同一 profile 的桌面端与浏览器共用这一份',
+        'storage.localOnly': '仅本浏览器: Host 设置不可用, 配置保存在这台浏览器的本地存储里',
+        'storage.hostWaiting': '正在读取 Host 设置, 暂时使用这台浏览器的本地配置',
+        'storage.hostRejected': 'Host 未接受写入: 改动只保存在本浏览器, 可以再保存一次重试',
+        'storage.hostOffline': '连不上 Host 设置: 改动只保存在本浏览器, 恢复后会随下一次保存写入',
         'io.title': '导出 / 导入',
         'io.export': '导出',
         'io.copy': '复制',
@@ -942,15 +1234,15 @@ window.__ModuleLoader__.load({
         'io.copied': '已复制',
         'io.copyFailed': '复制失败，请手动全选复制',
         'io.imported': '已导入',
-        'io.badJson': 'JSON 解析失败，请检查粘贴内容。',
-        'io.badFormat': '无法识别的格式：只支持 format 1。',
-        'io.badPlugin': '这不是本插件的配置（plugin 字段不匹配）。',
+        'io.badJson': 'JSON 解析失败, 请检查粘贴内容',
+        'io.badFormat': '无法识别的格式: 只支持 format 1',
+        'io.badPlugin': '这不是本插件的配置 (plugin 字段不匹配)',
         'button.save': '保存',
         'button.restoreDefault': '恢复插件预设',
         'button.discard': '放弃',
         'status.saved': '已保存',
-        'error.noNewline': '至少要有一个按键用于换行，否则草稿无法换行。',
-        'error.allNewline': '三个按键都设为换行，将无法用键盘发送草稿。',
+        'error.noNewline': '至少要有一个按键用于换行, 否则草稿无法换行',
+        'error.allNewline': '三个按键都设为换行, 将无法用键盘发送草稿',
       },
       en: {
         'nav': 'Enter newline',
@@ -982,6 +1274,11 @@ window.__ModuleLoader__.load({
         'sideChat.conflict': 'The side card holds another mode you picked there; following was turned off.',
         'diagnostics.copy': 'Copy diagnostics',
         'storage.volatile': 'Browser storage is unavailable; this setting only lasts for this session.',
+        'storage.host': 'Synced to the Host settings document: every browser on this profile shares it.',
+        'storage.localOnly': 'This browser only: Host settings are unavailable, so the configuration stays in local storage.',
+        'storage.hostWaiting': 'Reading the Host settings; this browser\'s local configuration applies until they arrive.',
+        'storage.hostRejected': 'The Host refused the write; the change is only saved in this browser. Save again to retry.',
+        'storage.hostOffline': 'The Host settings service is unreachable; the change is only saved in this browser and is written on the next save.',
         'io.title': 'Export / import',
         'io.export': 'Export',
         'io.copy': 'Copy',
@@ -1056,6 +1353,12 @@ window.__ModuleLoader__.load({
         fontSize: '12px',
         lineHeight: '18px',
         color: 'var(--dsw-alias-state-warn-primary)',
+      },
+      // Where the configuration is stored; quieter than the mapping itself.
+      statusHost: {
+        fontSize: '12px',
+        lineHeight: '18px',
+        color: 'var(--dsw-alias-label-tertiary)',
       },
       sectionTitle: {
         margin: '18px 0 0',
@@ -1422,6 +1725,18 @@ window.__ModuleLoader__.load({
           shift: t(`action.${draft.shiftEnter}`),
         })
         : null
+      // Where the configuration lives decides what "Saved" actually promises,
+      // so the box states it next to the mapping itself.
+      const host = hostState()
+      const hostText = host === 'synced'
+        ? t('storage.host')
+        : host === 'rejected'
+          ? t('storage.hostRejected')
+          : host === 'offline'
+            ? t('storage.hostOffline')
+            : host === 'unavailable'
+              ? t('storage.localOnly')
+              : t('storage.hostWaiting')
       // The draft and the live map both count: either one off the factory map
       // means there is something to restore.
       const atPluginDefault = sameBindings(draft, DEFAULT_BINDINGS) && sameBindings(bindings, DEFAULT_BINDINGS)
@@ -1533,7 +1848,8 @@ window.__ModuleLoader__.load({
         h('h2', { style: STYLE.pageTitle }, t('page.title')),
         h('div', { style: STYLE.statusBox, role: 'status' },
           h('div', { style: STYLE.statusText }, status),
-          draftStatus === null ? null : h('div', { style: STYLE.statusDraft }, draftStatus)),
+          draftStatus === null ? null : h('div', { style: STYLE.statusDraft }, draftStatus),
+          h('div', { style: STYLE.statusHost }, hostText)),
         h('div', { style: STYLE.sectionTitle }, t('preset.title')),
         h('div', { style: STYLE.presetList, role: 'radiogroup', 'aria-label': t('preset.title') },
           h(PresetCard, {
@@ -1671,6 +1987,7 @@ window.__ModuleLoader__.load({
       // Exposed for the bundled check (`npm test`); nothing in DSH reads it.
       __test: {
         DEFAULT_BINDINGS, GESTURES, PRESET_KEY, STORAGE_KEY, SIDE_CHAT_KEY, VERSION,
+        HOST_NS, HOST_MIGRATED_KEY,
         normalizeBindings, sameBindings, validateBindings,
         buildExportDocument, parseImportDocument,
         menuState, gestureOf, isComposerShaped, getStatus,
@@ -1695,8 +2012,10 @@ window.__ModuleLoader__.load({
         // The busy-send preference decides which gesture carries which mode;
         // without the settings service every send falls back to plain Enter.
         // The same service carries the side card's own settings row, which the
-        // follow switch projects this plugin's mapping onto.
+        // follow switch projects this plugin's mapping onto, and this plugin's
+        // own row, which holds the shared configuration.
         let stopSideChat = null
+        let stopHost = null
         if (typeof ctx.inject === 'function') {
           ctx.inject(['configForms'], (scope) => {
             try {
@@ -1709,6 +2028,11 @@ window.__ModuleLoader__.load({
             } catch {
               stopSideChat = null
             }
+            try {
+              stopHost = attachHost(scope.configForms)
+            } catch {
+              stopHost = null
+            }
           })
         }
         ctx.effect(() => () => {
@@ -1716,7 +2040,11 @@ window.__ModuleLoader__.load({
             stopSideChat()
             stopSideChat = null
           }
-        }, 'composer-enter-newline: side chat follow')
+          if (stopHost !== null) {
+            stopHost()
+            stopHost = null
+          }
+        }, 'composer-enter-newline: settings subscriptions')
 
         ctx.effect(() => ctx.locale.register(NS, DICT), 'composer-enter-newline: dictionaries')
         const t = ctx.locale.bind(NS)

@@ -1,7 +1,7 @@
 {
   "name": "dsh-enter-newline",
-  "version": "1.4.0",
-  "description": "Two composer key configurations: the plugin configuration maps Enter to a line break and Ctrl/Cmd+Enter / Shift+Enter to steer / queue; the default configuration hot-disables the plugin and hands every key back to DSH. Includes a one-click restore of the plugin default and JSON export/import of the saved configuration.",
+  "version": "1.5.0",
+  "description": "Two composer key configurations: the plugin configuration maps Enter to a line break and Ctrl/Cmd+Enter / Shift+Enter to steer / queue; the default configuration hot-disables the plugin and hands every key back to DSH. The configuration lives in the Host settings document (one copy per profile, shared by every browser) with browser storage as the offline fallback, and migrates the browser copy on first run. Includes a one-click restore of the plugin default and JSON export/import of the saved configuration.",
   "license": "MIT",
   "author": "Librorum",
   "repository": {
@@ -29,8 +29,11 @@
     "node": ">=20",
     "dsh": ">=0.2.2-rc.5 <0.3.0-0"
   },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0"
+  },
   "scripts": {
-    "test": "node test/client.test.mjs",
+    "test": "node test/client.test.mjs && node test/host.test.mjs",
     "prepublishOnly": "npm test"
   },
   "exports": {

@@ -123,7 +123,7 @@ const createPlugin = () => registration.factory(name => {
   throw new Error(`unexpected require: ${name}`)
 })
 
-const mount = ({ bindings, preset, busyEnter, sidebar, sidechatFollow } = {}) => {
+const mount = ({ bindings, preset, busyEnter, sidebar, sidechatFollow, host } = {}) => {
   listeners = []
   disposers.length = 0
   hooks.index = 0
@@ -148,6 +148,8 @@ const mount = ({ bindings, preset, busyEnter, sidebar, sidechatFollow } = {}) =>
   const sidebarForm = sidebar === undefined
     ? null
     : makeForm({ value: { pluginSettings: { sidechat: { submitKey: sidebar } } } })
+  // This plugin's own settings row: present only when a test asks for a Host.
+  const hostForm = host === undefined ? null : makeForm(host)
   const held = {
     form: sidebarForm,
     namespaces: sidebarForm === null
@@ -180,6 +182,7 @@ const mount = ({ bindings, preset, busyEnter, sidebar, sidechatFollow } = {}) =>
   const configForms = {
     get(namespace) {
       if (namespace === 'ui-conversation') return conversationForm
+      if (namespace === 'composer-enter-newline' && hostForm !== null) return hostForm
       if (namespace === 'better-sidebar' && sidebarForm !== null) return sidebarForm
       throw new Error(`unexpected namespace: ${namespace}`)
     },
@@ -212,7 +215,7 @@ const mount = ({ bindings, preset, busyEnter, sidebar, sidechatFollow } = {}) =>
     },
   }
   plugin.apply(ctx)
-  return { plugin, registrations, dictionaries, disposers, sidebarForm, mirror }
+  return { plugin, registrations, dictionaries, disposers, sidebarForm, mirror, hostForm }
 }
 
 /** Apply one settings path op the way the Host does (creating maps as needed). */
@@ -224,13 +227,14 @@ const applySet = (value, path, next) => {
 }
 
 /** A settings form stand-in: snapshots, subscriptions, and Host-like echoes. */
-const makeForm = ({ status = 'ready', value = undefined } = {}) => {
+const makeForm = ({ status = 'ready', value = undefined, user = {}, revision = 1 } = {}) => {
   const subscribers = new Set()
   const form = {
     calls: [],
     accept: true,
+    fail: false,
     hold: null,
-    snapshot: { status, value, base: {}, user: {}, revision: 1, writable: true },
+    snapshot: { status, value, base: {}, user, revision, writable: true },
     getSnapshot: () => form.snapshot,
     subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn) },
     emit(patch) {
@@ -240,6 +244,7 @@ const makeForm = ({ status = 'ready', value = undefined } = {}) => {
     async mutate(ops) {
       form.calls.push(ops)
       if (form.hold !== null) await form.hold
+      if (form.fail) throw new Error('settings transport is offline')
       if (!form.accept) return false
       let next = form.snapshot.value
       for (const op of ops) next = applySet(next, op.path, op.value)
@@ -372,7 +377,8 @@ assert.deepEqual(Object.keys(zh).sort(), [
   'sideChat.loading', 'sideChat.missing', 'sideChat.mode.enter', 'sideChat.mode.modEnter',
   'sideChat.rejected', 'sideChat.synced', 'sideChat.title',
   'status.draft', 'status.dsh', 'status.plugin', 'status.saved',
-  'storage.volatile',
+  'storage.host', 'storage.hostOffline', 'storage.hostRejected', 'storage.hostWaiting',
+  'storage.localOnly', 'storage.volatile',
 ].sort())
 assert.equal(zh['action.newline'], '换行', 'the action is called 换行, not 插入换行')
 assert.equal(zh['nav'], 'Enter 换行')
@@ -557,7 +563,7 @@ assert.ok(api, 'apply installs window.__dshEnterNewline')
 assert.equal(api.version, pkg.version, 'the API version matches package.json')
 assert.equal(first.plugin.__test.VERSION, pkg.version, 'the bundled VERSION constant matches package.json')
 assert.deepEqual(Object.keys(api.getStatus()).sort(), [
-  'anchor', 'bindings', 'busyEnter', 'composers', 'lastKey',
+  'anchor', 'bindings', 'busyEnter', 'composers', 'host', 'hostRevision', 'lastKey',
   'menuBlocks', 'plugin', 'preset', 'sideChat', 'storage', 'version',
 ])
 assert.deepEqual(api.getStatus().sideChat, {
@@ -1078,6 +1084,249 @@ assert.equal(suite.sidebarForm.calls.length, 1, 'booting with following on re-pr
 assert.equal(suite.sidebarForm.calls[0][0].value, 'mod-enter')
 assert.equal(sideModeOf().follow, true)
 assert.equal(sideModeOf().mode, 'mod-enter')
+
+// --- Host settings (one shared configuration per profile) -------------------
+const HOST_MIGRATED_KEY = first.plugin.__test.HOST_MIGRATED_KEY
+assert.equal(first.plugin.__test.HOST_NS, 'composer-enter-newline', 'the namespace is the Loader entry id')
+
+// A served row that already carries user fields is the source of truth, and
+// the browser copy becomes its cache.
+let hosted = mountPage({
+  bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
+  host: {
+    value: { preset: 'plugin', enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' },
+    user: { enter: 'queue' },
+  },
+})
+await wait(0)
+api = fakeWindow.__dshEnterNewline
+tree = hosted.render()
+dict = hosted.dict
+assert.equal(api.getStatus().host, 'synced', 'a ready row is synced')
+assert.equal(api.getStatus().storage, 'host', 'the Host holds the configuration now')
+assert.deepEqual(api.getStatus().bindings, { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' }, 'the Host map is live')
+assert.equal(api.getStatus().hostRevision, 1, 'the snapshot revision is reported')
+assert.deepEqual(
+  JSON.parse(storage.get(STORAGE_KEY)),
+  { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' },
+  'the Host value is mirrored into the browser cache',
+)
+assert.equal(hosted.hostForm.calls.length, 0, 'a document with user fields is never migrated into')
+assert.ok(textOf(tree).includes(dict['storage.host']), 'the page says where the configuration lives')
+;({ event, replay } = press(makeComposer()))
+assert.ok(event.defaultPrevented, 'the Host map drives the composer')
+assert.equal(replay.shiftKey, false, 'Enter follows the Host mapping')
+
+// An unavailable row falls back to the browser copy, exactly like 1.4.0.
+let fallback = mountPage({
+  bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
+  host: { status: 'unavailable' },
+})
+await wait(0)
+api = fakeWindow.__dshEnterNewline
+tree = fallback.render()
+dict = fallback.dict
+assert.equal(api.getStatus().host, 'unavailable')
+assert.equal(api.getStatus().storage, 'local')
+assert.deepEqual(api.getStatus().bindings, { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' })
+assert.ok(textOf(tree).includes(dict['storage.localOnly']), 'the page admits it is browser-local')
+assert.equal(fallback.hostForm.calls.length, 0, 'no write is attempted without a served row')
+
+// A first run with an empty document hands this browser's values over once.
+storage.delete(HOST_MIGRATED_KEY)
+let migrating = mountPage({
+  bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
+  preset: 'dsh',
+  host: { value: undefined },
+})
+await wait(0)
+api = fakeWindow.__dshEnterNewline
+assert.equal(migrating.hostForm.calls.length, 1, 'exactly one migration write')
+const migratedOps = migrating.hostForm.calls[0]
+assert.deepEqual(migratedOps.map(op => op.path.join('.')), ['preset', 'enter', 'ctrlEnter', 'shiftEnter'])
+assert.deepEqual(migratedOps.map(op => op.value), ['dsh', 'steer', 'queue', 'newline'], 'the browser values move over as they are')
+assert.equal(storage.get(HOST_MIGRATED_KEY), '1', 'the migration is marked')
+assert.equal(api.getStatus().host, 'synced')
+assert.equal(api.getStatus().preset, 'dsh', 'the migrated preset is live')
+
+// The marker makes it one-shot: a second start sends nothing.
+let settled = mountPage({
+  bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
+  preset: 'dsh',
+  host: { value: undefined },
+})
+await wait(0)
+assert.equal(settled.hostForm.calls.length, 0, 'a marked browser never migrates twice')
+assert.deepEqual(
+  fakeWindow.__dshEnterNewline.getStatus().bindings,
+  { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
+  'the browser values stay live',
+)
+
+// Saving writes all four fields to the Host in one mutation.
+storage.set(HOST_MIGRATED_KEY, '1')
+hosted = mountPage({
+  bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+  host: {
+    value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+    user: { enter: 'newline' },
+  },
+})
+await wait(0)
+tree = hosted.render()
+dict = hosted.dict
+const writesBeforeSave = hosted.hostForm.calls.length
+selects(tree)[1].props.onChange({ target: { value: 'queue' } })
+tree = hosted.render()
+button(tree, '保存').props.onClick()
+await wait(0)
+assert.equal(hosted.hostForm.calls.length, writesBeforeSave + 1, 'one mutation per save')
+assert.deepEqual(hosted.hostForm.calls.at(-1).map(op => op.value), ['plugin', 'newline', 'queue', 'queue'])
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().storage, 'host')
+
+// Switching presets reaches the document too, coalesced into one write.
+radio(tree, '默认配置').props.onClick()
+await wait(0)
+assert.equal(hosted.hostForm.calls.at(-1)[0].value, 'dsh', 'the preset switch is written to the Host')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().preset, 'dsh')
+
+// A refused Host write keeps the local value and says so; the optimistic
+// "Saved" stays because the local save really did happen.
+let rejecting = mountPage({
+  bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+  host: {
+    value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+    user: { enter: 'newline' },
+  },
+})
+await wait(0)
+rejecting.hostForm.accept = false
+tree = rejecting.render()
+dict = rejecting.dict
+selects(tree)[1].props.onChange({ target: { value: 'queue' } })
+tree = rejecting.render()
+button(tree, '保存').props.onClick()
+await wait(0)
+tree = rejecting.render()
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'rejected')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().storage, 'local')
+assert.deepEqual(
+  fakeWindow.__dshEnterNewline.getStatus().bindings,
+  { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' },
+  'a refused write does not roll the local value back',
+)
+assert.deepEqual(JSON.parse(storage.get(STORAGE_KEY)), { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' }, 'the browser copy keeps it')
+assert.ok(textOf(tree).includes(dict['storage.hostRejected']), 'the page reports the refusal')
+
+// A transport failure is reported as offline, not as a refusal.
+rejecting.hostForm.accept = true
+rejecting.hostForm.fail = true
+selects(tree)[2].props.onChange({ target: { value: 'newline' } })
+tree = rejecting.render()
+button(tree, '保存').props.onClick()
+await wait(0)
+tree = rejecting.render()
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'offline')
+assert.ok(textOf(tree).includes(dict['storage.hostOffline']), 'the page distinguishes an unreachable Host')
+rejecting.hostForm.fail = false
+
+// Another browser's change is adopted live, without wiping an unsaved draft.
+let external = mountPage({
+  host: {
+    value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+    user: { enter: 'newline' },
+  },
+})
+await wait(0)
+tree = external.render()
+dict = external.dict
+selects(tree)[0].props.onChange({ target: { value: 'steer' } })
+tree = external.render()
+external.hostForm.emit({
+  value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' },
+  revision: 2,
+})
+tree = external.render()
+assert.deepEqual(
+  fakeWindow.__dshEnterNewline.getStatus().bindings,
+  { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' },
+  'the external change is live',
+)
+assert.equal(selects(tree)[0].props.value, 'steer', 'the unsaved draft survives the adoption')
+assert.ok(textOf(tree).includes('未保存：'), 'the draft line still marks the unsaved edit')
+
+// The first snapshot may still be loading; the page says so instead of
+// claiming either store.
+storage.set(HOST_MIGRATED_KEY, '1')
+let loading = mountPage({ host: { status: 'loading' } })
+await wait(0)
+tree = loading.render()
+dict = loading.dict
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'local')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().storage, 'local')
+assert.ok(textOf(tree).includes(dict['storage.hostWaiting']), 'the page reports the pending read')
+loading.hostForm.emit({
+  status: 'ready',
+  value: { preset: 'dsh', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+  revision: 3,
+})
+tree = loading.render()
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().preset, 'dsh', 'the ready snapshot is adopted')
+
+// A save made before the first snapshot arrived still reaches the document
+// instead of being overwritten by the older value the snapshot carries.
+storage.set(HOST_MIGRATED_KEY, '1')
+let early = mountPage({ bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' }, host: { status: 'loading' } })
+await wait(0)
+tree = early.render()
+dict = early.dict
+selects(tree)[1].props.onChange({ target: { value: 'queue' } })
+tree = early.render()
+button(tree, '保存').props.onClick()
+await wait(0)
+assert.equal(early.hostForm.calls.length, 0, 'nothing is written while the Host is still loading')
+early.hostForm.emit({
+  status: 'ready',
+  value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+  revision: 4,
+})
+await wait(0)
+assert.equal(early.hostForm.calls.length, 1, 'the pre-answer save is written once the row is ready')
+assert.deepEqual(early.hostForm.calls[0].map(op => op.value), ['plugin', 'newline', 'queue', 'queue'])
+assert.deepEqual(
+  fakeWindow.__dshEnterNewline.getStatus().bindings,
+  { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' },
+  'the earlier save is not undone by the stale snapshot',
+)
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
+
+// Importing a map and a preset reaches the document as ONE mutation.
+let importing = mountPage({
+  host: {
+    value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+    user: { enter: 'newline' },
+  },
+})
+await wait(0)
+tree = importing.render()
+const writesBeforeImport = importing.hostForm.calls.length
+elementsOf(tree, 'textarea')[0].props.onChange({
+  target: {
+    value: JSON.stringify({
+      plugin: 'dsh-enter-newline',
+      format: 1,
+      preset: 'dsh',
+      bindings: { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'steer' },
+    }),
+  },
+})
+tree = importing.render()
+button(tree, '导入').props.onClick()
+await wait(0)
+assert.equal(importing.hostForm.calls.length, writesBeforeImport + 1, 'the import is one write, not two')
+assert.deepEqual(importing.hostForm.calls.at(-1).map(op => op.value), ['dsh', 'newline', 'queue', 'steer'])
 
 // --- storage failure is reported, then cleared once writes work again ------
 // Runs last: it leaves the fake store's setItem swapped out for two renders.
