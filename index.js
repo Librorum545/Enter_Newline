@@ -3,13 +3,19 @@
  *
  * It declares the one thing only the Host can own: the volatile user settings
  * schema (`Config`). The browser half (client.js) keeps the key behavior and
- * writes the four fields through the settings forms service, so the same
- * profile shares one configuration across browsers instead of one per browser.
+ * writes the document through the settings forms service, so the same profile
+ * shares one configuration across browsers instead of one per browser.
  *
  * Every field is `.volatile()`: the settings service skips a namespace whose
- * Config has no volatile field, and refuses writes outside one. The four fields
- * are flat and named exactly like the localStorage keys the plugin has used
- * since 1.2, so the one-time migration is a field-by-field copy.
+ * Config has no volatile field, and refuses writes outside one. The four flat
+ * fields keep the names this plugin has used since 1.2 (they were the browser
+ * storage keys back then), and the two added in 1.6 (`disabled`, `extras`) only
+ * add fields — no name changes, so an existing document keeps working without a
+ * migration.
+ *
+ * The `extras` chords are plain strings on purpose: the shape of a chord is a
+ * client concern, and the Host only guarantees the type and the volatile path.
+ * `disabled` is the "this original key does nothing" switch per row.
  *
  * `Config` is `undefined` when `@deepseek-ai/schemastery` cannot be resolved
  * (a `link:` install whose profile has no copy of it). The plugin then loads
@@ -96,16 +102,32 @@ const Action = z === undefined
   : z.union(ACTIONS.map(action => z.const(action)))
 
 /**
- * Volatile user preferences, keyed by the localStorage names they replace.
+ * Volatile user preferences, keyed by the names the plugin has always used.
  *
  * `preset` is the whole-preset switch: "plugin" applies the mapping, "dsh"
- * hands every gesture back to DSH.
+ * hands every gesture back to DSH. `disabled` turns one row's original key off
+ * inside the composer; `extras` holds the chords recorded for each row, in
+ * recording order.
  */
 export const Config = z === undefined ? undefined : z.object({
   preset: z.union([z.const('plugin'), z.const('dsh')]).default('plugin').volatile(),
   enter: Action.default('newline').volatile(),
   ctrlEnter: Action.default('steer').volatile(),
   shiftEnter: Action.default('queue').volatile(),
+  // Original key turned off: swallowed inside the composer, never falling back
+  // to the native gesture.
+  disabled: z.object({
+    enter: z.boolean().default(false),
+    ctrlEnter: z.boolean().default(false),
+    shiftEnter: z.boolean().default(false),
+  }).default({ enter: false, ctrlEnter: false, shiftEnter: false }).volatile(),
+  // Recorded equivalent chords per row. Any string: the shape of a chord is a
+  // client concern; the Host guarantees the type and the volatile path.
+  extras: z.object({
+    enter: z.array(z.string()).default([]),
+    ctrlEnter: z.array(z.string()).default([]),
+    shiftEnter: z.array(z.string()).default([]),
+  }).default({ enter: [], ctrlEnter: [], shiftEnter: [] }).volatile(),
 })
 
 /**

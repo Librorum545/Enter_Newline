@@ -35,7 +35,11 @@ if (mod.Config === undefined) {
   assert.equal(typeof mod.Config, 'undefined')
 } else {
   const fields = fieldsOf(mod.Config)
-  assert.deepEqual(Object.keys(fields), ['preset', 'enter', 'ctrlEnter', 'shiftEnter'], 'the four flat fields')
+  assert.deepEqual(
+    Object.keys(fields),
+    ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras'],
+    'the four 1.5 fields plus the two added in 1.6',
+  )
   for (const [name, node] of Object.entries(fields)) {
     // A namespace without volatile fields is skipped by settings.describe and
     // every write is refused, so this is the load-bearing assertion.
@@ -45,10 +49,22 @@ if (mod.Config === undefined) {
   assert.equal(fields.enter.meta.default, 'newline')
   assert.equal(fields.ctrlEnter.meta.default, 'steer')
   assert.equal(fields.shiftEnter.meta.default, 'queue')
+  // The nested volatile objects carry their own defaults: a document that never
+  // wrote them resolves to "nothing disabled, no extra chords".
+  assert.deepEqual(fields.disabled.meta.default, { enter: false, ctrlEnter: false, shiftEnter: false })
+  assert.deepEqual(fields.extras.meta.default, { enter: [], ctrlEnter: [], shiftEnter: [] })
 
-  // The field names are the localStorage names: the migration is a copy.
+  // The field names are the names the plugin has always used: adding fields is
+  // what keeps an existing document valid without a migration.
   const parsed = mod.Config({})
-  assert.deepEqual(Object.keys(parsed).sort(), ['ctrlEnter', 'enter', 'preset', 'shiftEnter'])
+  assert.deepEqual(Object.keys(parsed).sort(), ['ctrlEnter', 'disabled', 'enter', 'extras', 'preset', 'shiftEnter'])
+  assert.deepEqual(parsed.disabled.get(), { enter: false, ctrlEnter: false, shiftEnter: false })
+  assert.deepEqual(parsed.extras.get(), { enter: [], ctrlEnter: [], shiftEnter: [] })
+
+  // A 1.5 document (only the four fields) still resolves, new fields defaulted.
+  const legacy = mod.Config({ preset: 'dsh', enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' })
+  assert.deepEqual(legacy.disabled.get(), { enter: false, ctrlEnter: false, shiftEnter: false })
+  assert.deepEqual(legacy.extras.get(), { enter: [], ctrlEnter: [], shiftEnter: [] })
 
   // Every action is validated by the Host, not only by the page.
   for (const action of ['newline', 'steer', 'queue']) {
@@ -56,6 +72,17 @@ if (mod.Config === undefined) {
   }
   assert.throws(() => mod.Config({ enter: 'bogus' }), 'an unknown action is refused')
   assert.throws(() => mod.Config({ preset: 'other' }), 'an unknown preset is refused')
+
+  // The chord strings are opaque to the Host: type only, no enum (the client
+  // owns chord legality, which is the price of "any chord").
+  assert.deepEqual(
+    mod.Config({ extras: { enter: ['Alt+Enter'] } }).extras.get().enter,
+    ['Alt+Enter'],
+    'a recorded chord is stored as it was sent',
+  )
+  assert.throws(() => mod.Config({ extras: { enter: 'Alt+Enter' } }), 'a non-array extras field is refused')
+  assert.throws(() => mod.Config({ extras: { enter: [1] } }), 'a non-string chord is refused')
+  assert.throws(() => mod.Config({ disabled: { enter: 'yes' } }), 'a non-boolean switch is refused')
 }
 
 // apply(): the generated page is turned off for this plugin's own instance.

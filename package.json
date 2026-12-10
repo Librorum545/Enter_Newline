@@ -1,7 +1,7 @@
 {
   "name": "dsh-enter-newline",
-  "version": "1.5.0",
-  "description": "Two composer key configurations: the plugin configuration maps Enter to a line break and Ctrl/Cmd+Enter / Shift+Enter to steer / queue; the default configuration hot-disables the plugin and hands every key back to DSH. The configuration lives in the Host settings document (one copy per profile, shared by every browser) with browser storage as the offline fallback, and migrates the browser copy on first run. Includes a one-click restore of the plugin default and JSON export/import of the saved configuration.",
+  "version": "1.6.0",
+  "description": "Two composer key configurations: the plugin configuration maps Enter to a line break, Ctrl/Cmd+Enter to steer and Shift+Enter to queue, records any number of extra chords per row, and can turn an original key off inside the composer; the default configuration hot-disables the plugin and hands every key back to DSH. The whole document lives in the Host settings document (one copy per profile, shared by every browser) with browser storage as the offline cache; includes a one-click restore of the plugin default and JSON export/import of the same document.",
   "license": "MIT",
   "author": "Librorum",
   "repository": {
@@ -23,6 +23,8 @@
     "enter",
     "newline",
     "keymap",
+    "shortcut",
+    "chord",
     "settings"
   ],
   "engines": {

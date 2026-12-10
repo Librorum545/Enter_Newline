@@ -89,8 +89,12 @@ const fakeWindow = {
   __ModuleLoader__: {
     load(registration) { fakeWindow.registration = registration },
   },
+  // The recorder installs and removes a capture listener on demand, so removal
+  // has to really work here (the plugin relies on it to stay modal-free).
   addEventListener(type, fn) { listeners.push({ type, fn }) },
-  removeEventListener() {},
+  removeEventListener(type, fn) {
+    listeners = listeners.filter(listener => !(listener.type === type && listener.fn === fn))
+  },
   localStorage: {
     getItem: key => (storage.has(key) ? storage.get(key) : null),
     setItem: (key, value) => { storage.set(key, String(value)) },
@@ -103,9 +107,13 @@ run(fakeWindow, fakeDocument, FakeElement, FakeKeyboardEvent)
 const registration = fakeWindow.registration
 assert.equal(registration.id, 'dsh-enter-newline')
 
-const STORAGE_KEY = 'composer-enter-newline:bindings:v1'
-const PRESET_KEY = 'composer-enter-newline:preset'
+const CONFIG_KEY = 'composer-enter-newline:config'
+const LEGACY_BINDINGS_KEY = 'composer-enter-newline:bindings:v1'
+const LEGACY_PRESET_KEY = 'composer-enter-newline:preset'
 const SIDE_CHAT_KEY = 'composer-enter-newline:sidechat-sync'
+
+/** @returns the stored document, parsed. */
+const storedConfig = () => JSON.parse(storage.get(CONFIG_KEY))
 
 // Capture the plugin's console diagnostics instead of printing them.
 const logs = { info: [], warn: [] }
@@ -123,7 +131,9 @@ const createPlugin = () => registration.factory(name => {
   throw new Error(`unexpected require: ${name}`)
 })
 
-const mount = ({ bindings, preset, busyEnter, sidebar, sidechatFollow, host } = {}) => {
+const mount = ({
+  bindings, preset, disabled, extras, config, legacy, busyEnter, sidebar, sidechatFollow, host,
+} = {}) => {
   listeners = []
   disposers.length = 0
   hooks.index = 0
@@ -132,10 +142,23 @@ const mount = ({ bindings, preset, busyEnter, sidebar, sidechatFollow, host } = 
   hooks.cleanups.length = 0
   fakeDocument.composers = []
   fakeDocument.menus = []
-  if (bindings === undefined) storage.delete(STORAGE_KEY)
-  else storage.set(STORAGE_KEY, JSON.stringify(bindings))
-  if (preset === undefined) storage.delete(PRESET_KEY)
-  else storage.set(PRESET_KEY, preset)
+  storage.delete(CONFIG_KEY)
+  storage.delete(LEGACY_BINDINGS_KEY)
+  storage.delete(LEGACY_PRESET_KEY)
+  if (config !== undefined) {
+    storage.set(CONFIG_KEY, JSON.stringify(config))
+  } else if (legacy !== undefined) {
+    // The pre-1.6 shape: what an upgrade finds on the first boot.
+    if (legacy.bindings !== undefined) storage.set(LEGACY_BINDINGS_KEY, JSON.stringify(legacy.bindings))
+    if (legacy.preset !== undefined) storage.set(LEGACY_PRESET_KEY, legacy.preset)
+  } else if (bindings !== undefined || preset !== undefined || disabled !== undefined || extras !== undefined) {
+    storage.set(CONFIG_KEY, JSON.stringify({
+      preset: preset ?? 'plugin',
+      bindings: bindings ?? { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+      disabled: disabled ?? { enter: false, ctrlEnter: false, shiftEnter: false },
+      extras: extras ?? { enter: [], ctrlEnter: [], shiftEnter: [] },
+    }))
+  }
   if (sidechatFollow === undefined) storage.delete(SIDE_CHAT_KEY)
   else storage.set(SIDE_CHAT_KEY, sidechatFollow ? 'on' : 'off')
 
@@ -344,19 +367,124 @@ assert.equal(section.options.order, 5)
 assert.equal(section.options.label(), 'Enter 换行')
 
 // The page configures these three gestures in this order, with these defaults.
-const { DEFAULT_BINDINGS, GESTURES, normalizeBindings, validateBindings } = first.plugin.__test
+const t = first.plugin.__test
+const {
+  DEFAULT_BINDINGS, DEFAULT_DISABLED, GESTURES, ORIGINAL_CHORDS,
+  normalizeBindings, normalizeConfig, sameConfig, validateConfig, defaultConfig,
+  chordOf, canonicalChord, formatChord, chordProblem, chordWarning, ownerIn,
+} = t
 assert.deepEqual(GESTURES.map(g => g.keyCap), ['Enter', 'Ctrl/Cmd+Enter', 'Shift+Enter'])
 assert.deepEqual(DEFAULT_BINDINGS, { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' })
+assert.deepEqual(DEFAULT_DISABLED, { enter: false, ctrlEnter: false, shiftEnter: false })
+assert.deepEqual(ORIGINAL_CHORDS, { enter: 'Enter', ctrlEnter: 'Ctrl+Enter', shiftEnter: 'Shift+Enter' })
+assert.equal(t.CONFIG_KEY, CONFIG_KEY, 'one storage key')
+assert.equal(t.LEGACY_BINDINGS_KEY, LEGACY_BINDINGS_KEY)
+assert.equal(t.LEGACY_PRESET_KEY, LEGACY_PRESET_KEY)
 
-// Save-time rule: keep at least one line break and one send.
-assert.equal(validateBindings({ enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'queue' }), 'error.noNewline')
-assert.equal(validateBindings({ enter: 'newline', ctrlEnter: 'newline', shiftEnter: 'newline' }), 'error.allNewline')
-assert.equal(validateBindings({ enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'steer' }), null)
-assert.equal(validateBindings({ enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' }), null)
+/** @returns a whole document with the given parts, defaults filled. */
+const doc = (patch = {}) => ({ ...defaultConfig(), ...patch })
+
+// Save-time rule: keep at least one line break and one send, across the
+// enabled original keys and every recorded chord.
+assert.equal(validateConfig(doc({ bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'queue' } })), 'error.noNewline')
+assert.equal(validateConfig(doc({ bindings: { enter: 'newline', ctrlEnter: 'newline', shiftEnter: 'newline' } })), 'error.allNewline')
+assert.equal(validateConfig(doc({ bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'steer' } })), null)
+assert.equal(validateConfig(doc({ bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' } })), null)
+// A disabled key contributes nothing: all three off with no extras is refused.
+assert.equal(
+  validateConfig(doc({ disabled: { enter: true, ctrlEnter: true, shiftEnter: true } })),
+  'error.noNewline',
+  'disabling every key leaves nothing to break the line',
+)
+// A recorded chord still works on a disabled row, so it can carry the action.
+assert.equal(
+  validateConfig(doc({
+    disabled: { enter: true, ctrlEnter: true, shiftEnter: true },
+    extras: { enter: ['Alt+Enter'], ctrlEnter: ['Alt+S'], shiftEnter: [] },
+  })),
+  null,
+  'recorded chords carry the line break and the send even with every original key off',
+)
+// Illegal chords never survive normalization, so they cannot reach a save.
+assert.equal(
+  validateConfig(doc({ extras: { enter: ['q'], ctrlEnter: [], shiftEnter: [] } })),
+  'error.printable',
+  'a bare printable chord is refused',
+)
 
 // A partial or malformed map completes from the defaults.
 assert.deepEqual(normalizeBindings({ enter: 'queue' }), { enter: 'queue', ctrlEnter: 'steer', shiftEnter: 'queue' })
 assert.deepEqual(normalizeBindings(null), { ...DEFAULT_BINDINGS })
+
+// A malformed document is repaired, not trusted: bad chords and duplicates are
+// dropped (a hand-edited YAML must never break the keydown path).
+assert.deepEqual(normalizeConfig(null), defaultConfig())
+assert.deepEqual(
+  normalizeConfig({ preset: 'dsh', bindings: { enter: 'explode' }, disabled: { enter: 1 } }).bindings,
+  { ...DEFAULT_BINDINGS },
+)
+assert.deepEqual(
+  normalizeConfig({ extras: { enter: ['Alt+Enter', 'alt+enter', 'q', 'Enter'] } }).extras,
+  { enter: ['Alt+Enter'], ctrlEnter: [], shiftEnter: [] },
+  'duplicates, illegal chords and original keys are dropped',
+)
+assert.deepEqual(
+  normalizeConfig({ extras: { enter: ['Ctrl+E'], ctrlEnter: ['CTRL+e'] } }).extras,
+  { enter: ['Ctrl+E'], ctrlEnter: [], shiftEnter: [] },
+  'canonicalization collapses two spellings of one chord',
+)
+
+// Chord normalization: modifier order, aliases, letters, named keys.
+const key = (k, extra = {}) => ({ key: k, ...extra })
+assert.equal(chordOf(key('j', { ctrlKey: true })), 'Ctrl+J')
+assert.equal(chordOf(key('j', { shiftKey: true, ctrlKey: true, altKey: true })), 'Ctrl+Alt+Shift+J')
+assert.equal(chordOf(key('Enter', { altKey: true })), 'Alt+Enter')
+assert.equal(chordOf(key('Enter', { metaKey: true })), 'Ctrl+Enter', 'Cmd/Meta is the primary modifier')
+assert.equal(chordOf(key(' ')), 'Space')
+assert.equal(chordOf(key('ArrowUp', { ctrlKey: true })), 'Ctrl+ArrowUp')
+assert.equal(chordOf(key('F7')), 'F7')
+assert.equal(chordOf(key('Control', { ctrlKey: true })), null, 'a bare modifier is not a chord')
+assert.equal(chordOf(key('Shift', { shiftKey: true })), null)
+assert.equal(chordOf({ code: 'KeyQ', ctrlKey: true }), 'Ctrl+Q', 'falls back to the physical key')
+assert.equal(canonicalChord('shift+ctrl+j'), 'Ctrl+Shift+J')
+assert.equal(canonicalChord('cmd+enter'), 'Ctrl+Enter')
+assert.equal(canonicalChord('alt + enter'), 'Alt+Enter')
+assert.equal(canonicalChord('f7'), 'F7')
+assert.equal(canonicalChord('Ctrl+'), null)
+assert.equal(canonicalChord('Enter+J'), null)
+assert.equal(formatChord('Ctrl+Shift+J'), 'Ctrl+Shift+J')
+
+// The legality rules: what the recorder refuses, and why.
+assert.equal(chordProblem('Ctrl+W'), 'error.reserved', 'the browser closes the tab first')
+assert.equal(chordProblem('F5'), 'error.reserved')
+assert.equal(chordProblem('Ctrl+Shift+J'), 'error.reserved', 'devtools')
+assert.equal(chordProblem('Alt+F4'), 'error.reserved')
+assert.equal(chordProblem('Escape'), 'error.escape')
+assert.equal(chordProblem('Ctrl+Escape'), 'error.escape')
+assert.equal(chordProblem('q'), 'error.printable')
+assert.equal(chordProblem('Shift+Q'), 'error.printable', 'Shift is not a real modifier for typing')
+assert.equal(chordProblem('Tab'), 'error.printable')
+assert.equal(chordProblem('Space'), 'error.printable')
+assert.equal(chordProblem('Enter'), null)
+assert.equal(chordProblem('Shift+Enter'), null)
+assert.equal(chordProblem('Alt+Enter'), null)
+assert.equal(chordProblem('Ctrl+Alt+E'), null, 'AltGr-risky, but allowed with a warning')
+assert.equal(chordWarning('Ctrl+Alt+E'), 'warn.altgr')
+assert.equal(chordWarning('Ctrl+E'), null)
+assert.equal(chordProblem('F7'), null, 'a lone function key is usable')
+assert.equal(chordProblem('Ctrl+F7'), null)
+
+// Ownership sees originals (and their disabled state) before recorded chords.
+assert.deepEqual(ownerIn(defaultConfig(), 'Enter'), { kind: 'original', gesture: 'enter' })
+assert.deepEqual(
+  ownerIn(doc({ disabled: { enter: true, ctrlEnter: false, shiftEnter: false } }), 'Enter'),
+  { kind: 'disabled', gesture: 'enter' },
+)
+assert.deepEqual(
+  ownerIn(doc({ extras: { enter: [], ctrlEnter: ['Alt+Enter'], shiftEnter: [] } }), 'Alt+Enter'),
+  { kind: 'extra', gesture: 'ctrlEnter', index: 0 },
+)
+assert.equal(ownerIn(defaultConfig(), 'Ctrl+Q'), null)
 
 // Dictionaries stay key-for-key balanced, and cover the page's copy.
 const zh = first.dictionaries[0].zh
@@ -366,19 +494,24 @@ assert.deepEqual(Object.keys(zh).sort(), [
   'action.newline', 'action.queue', 'action.steer',
   'anchor.found', 'anchor.missing', 'anchor.unknown',
   'button.discard', 'button.restoreDefault', 'button.save',
+  'chord.disable', 'chord.disableAria',
+  'chord.record', 'chord.recording', 'chord.remove',
   'diagnostics.copy',
-  'error.allNewline', 'error.noNewline',
-  'io.badFormat', 'io.badJson', 'io.badPlugin', 'io.copy', 'io.copyFailed', 'io.copied',
+  'error.action', 'error.allNewline', 'error.conflict', 'error.duplicate',
+  'error.escape', 'error.noNewline', 'error.printable', 'error.reserved',
+  'io.badChord', 'io.badJson', 'io.badShape', 'io.copy', 'io.copyFailed', 'io.copied',
   'io.export', 'io.import', 'io.imported', 'io.title',
   'nav', 'page.title',
   'preset.dsh', 'preset.dsh.desc', 'preset.plugin', 'preset.plugin.desc', 'preset.title',
+  'row.ctrlEnter', 'row.enter', 'row.shiftEnter',
   'select.aria',
   'sideChat.conflict', 'sideChat.follow', 'sideChat.limit',
   'sideChat.loading', 'sideChat.missing', 'sideChat.mode.enter', 'sideChat.mode.modEnter',
   'sideChat.rejected', 'sideChat.synced', 'sideChat.title',
-  'status.draft', 'status.dsh', 'status.plugin', 'status.saved',
+  'status.draft', 'status.dsh', 'status.none', 'status.plugin', 'status.saved',
   'storage.host', 'storage.hostOffline', 'storage.hostRejected', 'storage.hostWaiting',
   'storage.localOnly', 'storage.volatile',
+  'warn.altgr',
 ].sort())
 assert.equal(zh['action.newline'], '换行', 'the action is called 换行, not 插入换行')
 assert.equal(zh['nav'], 'Enter 换行')
@@ -410,11 +543,20 @@ assert.equal(replay.shiftKey, false)
 assert.ok(!event.defaultPrevented, 'Ctrl+Shift+Enter stays untouched')
 assert.equal(replay, undefined)
 
-;({ event } = press(makeComposer(), { ctrlKey: true, metaKey: true }))
-assert.ok(!event.defaultPrevented, 'Ctrl+Cmd+Enter stays untouched')
+// Cmd is the same primary modifier as Ctrl, so both primaries together are
+// still the Ctrl+Enter row (there is no separate "both" gesture any more).
+;({ event, replay } = press(makeComposer(), { ctrlKey: true, metaKey: true }))
+assert.ok(event.defaultPrevented, 'Ctrl+Cmd+Enter resolves to Ctrl+Enter')
+assert.equal(replay.ctrlKey, true)
 
 ;({ event } = press(makeComposer(), { isComposing: true }))
 assert.ok(!event.defaultPrevented, 'IME composition Enter stays untouched')
+
+// An unbound chord is left completely alone: no preventDefault, no decision.
+mount({ busyEnter: 'queue' })
+;({ event } = press(makeComposer(), { altKey: true }))
+assert.ok(!event.defaultPrevented, 'Alt+Enter is unbound by default and left to DSH')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().lastKey, null, 'an unbound chord is not recorded')
 
 // --- steering preference flips the chord -----------------------------------
 mount({ busyEnter: 'steer' })
@@ -437,6 +579,57 @@ mount({ bindings: { enter: 'explode', ctrlEnter: 42 } })
 ;({ replay } = press(makeComposer()))
 assert.equal(replay.shiftKey, true, 'unknown actions fall back to the defaults')
 
+// --- recorded equivalent keys ---------------------------------------------
+const queueComposer = makeComposer()
+mount({
+  extras: { enter: [], ctrlEnter: [], shiftEnter: ['Alt+Enter'] },
+  busyEnter: 'queue',
+})
+assert.equal(storedConfig().extras.shiftEnter.length, 1, 'the document holds the recorded chord')
+let pressed = press(queueComposer, { altKey: true })
+assert.ok(pressed.event.defaultPrevented, 'a recorded chord is intercepted')
+assert.equal(pressed.replay.key, 'Enter', 'it replays the composer gesture, not itself')
+assert.equal(pressed.replay.altKey, false)
+assert.equal(pressed.replay.ctrlKey, false, 'Shift+Enter=queue means a plain Enter replay')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().lastKey.chord, 'Alt+Enter', 'the actual chord is recorded')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().lastKey.gesture, 'shiftEnter', 'its row is recorded')
+// The original key keeps working next to the recorded one.
+pressed = press(queueComposer, { shiftKey: true })
+assert.ok(pressed.event.defaultPrevented, 'the original key still works')
+assert.equal(pressed.replay.ctrlKey, false)
+
+// A chord recorded on the Enter row carries the Enter row's action.
+mount({ extras: { enter: ['Ctrl+E'], ctrlEnter: [], shiftEnter: [] } })
+pressed = press(makeComposer(), { ctrlKey: true, key: 'e' })
+assert.ok(pressed.event.defaultPrevented, 'Ctrl+E on the Enter row is intercepted')
+assert.equal(pressed.replay.shiftKey, true, 'it inserts a line break')
+assert.equal(pressed.replay.key, 'Enter')
+
+// --- a disabled original key ----------------------------------------------
+mount({ disabled: { enter: true, ctrlEnter: false, shiftEnter: false }, busyEnter: 'queue' })
+const disabledComposer = makeComposer()
+pressed = press(disabledComposer)
+assert.ok(pressed.event.defaultPrevented, 'a disabled key is swallowed')
+assert.ok(pressed.event.propagationStopped, 'and never reaches the composer keymap')
+assert.equal(pressed.replay, undefined, 'nothing is replayed: no send, no line break')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().lastKey.decision, 'disabled')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().lastKey.chord, 'Enter')
+// The other rows are untouched.
+pressed = press(disabledComposer, { ctrlKey: true })
+assert.equal(pressed.replay.ctrlKey, true, 'the steer row still sends')
+
+// A disabled key with a recorded chord on the same row: the chord still works.
+mount({
+  disabled: { enter: true, ctrlEnter: false, shiftEnter: false },
+  extras: { enter: ['Alt+Enter'], ctrlEnter: [], shiftEnter: [] },
+  busyEnter: 'queue',
+})
+pressed = press(makeComposer(), { altKey: true })
+assert.ok(pressed.event.defaultPrevented, 'the recorded chord is still live')
+assert.equal(pressed.replay.shiftKey, true, 'and still breaks the line')
+pressed = press(makeComposer())
+assert.equal(pressed.replay, undefined, 'while the original key stays off')
+
 // --- default preset (follow DSH) ------------------------------------------
 mount({ preset: 'dsh' })
 for (const init of [{}, { ctrlKey: true }, { shiftKey: true }]) {
@@ -444,6 +637,18 @@ for (const init of [{}, { ctrlKey: true }, { shiftKey: true }]) {
   assert.ok(!event.defaultPrevented, 'default preset lets every gesture through')
   assert.equal(replay, undefined, 'default preset dispatches nothing')
 }
+// Under the default preset a disabled key and a recorded chord are native too.
+mount({
+  preset: 'dsh',
+  disabled: { enter: true, ctrlEnter: false, shiftEnter: false },
+  extras: { enter: [], ctrlEnter: [], shiftEnter: ['Alt+Enter'] },
+})
+for (const init of [{}, { altKey: true }]) {
+  ;({ event, replay } = press(makeComposer(), init))
+  assert.ok(!event.defaultPrevented, 'the default preset ignores the whole document')
+  assert.equal(replay, undefined)
+}
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().lastKey.decision, 'preset-dsh')
 
 // --- menu arbitration (three states) ---------------------------------------
 // A visible listbox elsewhere on the page no longer disables the composer.
@@ -563,8 +768,8 @@ assert.ok(api, 'apply installs window.__dshEnterNewline')
 assert.equal(api.version, pkg.version, 'the API version matches package.json')
 assert.equal(first.plugin.__test.VERSION, pkg.version, 'the bundled VERSION constant matches package.json')
 assert.deepEqual(Object.keys(api.getStatus()).sort(), [
-  'anchor', 'bindings', 'busyEnter', 'composers', 'host', 'hostRevision', 'lastKey',
-  'menuBlocks', 'plugin', 'preset', 'sideChat', 'storage', 'version',
+  'anchor', 'bindings', 'busyEnter', 'composers', 'disabled', 'extras', 'host', 'hostRevision',
+  'lastKey', 'menuBlocks', 'plugin', 'preset', 'sideChat', 'storage', 'version',
 ])
 assert.deepEqual(api.getStatus().sideChat, {
   present: false,
@@ -575,15 +780,21 @@ assert.deepEqual(api.getStatus().sideChat, {
 })
 assert.equal(api.getStatus().preset, 'plugin')
 assert.equal(api.getStatus().busyEnter, 'unknown', 'no settings service means unknown')
+assert.deepEqual(api.getStatus().disabled, { enter: false, ctrlEnter: false, shiftEnter: false })
+assert.deepEqual(api.getStatus().extras, { enter: [], ctrlEnter: [], shiftEnter: [] })
 // Every mount is a fresh factory closure, so nothing has been seen yet.
 assert.equal(api.getStatus().anchor, 'unknown')
 assert.equal(api.getStatus().lastKey, null)
 assert.equal(api.getStatus().storage, 'local')
 
-// The binding copy must not be a live reference.
+// The returned copy must not be a live reference.
 const copy = api.getBindings()
-copy.enter = 'steer'
-assert.equal(api.getBindings().enter, 'newline', 'getBindings returns a snapshot')
+copy.bindings.enter = 'steer'
+copy.disabled.enter = true
+copy.extras.shiftEnter.push('Alt+Enter')
+assert.equal(api.getBindings().bindings.enter, 'newline', 'getBindings returns a snapshot')
+assert.equal(api.getBindings().disabled.enter, false)
+assert.deepEqual(api.getBindings().extras.shiftEnter, [])
 assert.ok(api.inspect().includes('"version"'))
 assert.equal(JSON.parse(api.inspect()).plugin, 'dsh-enter-newline')
 
@@ -592,19 +803,23 @@ press(makeComposer())
 assert.equal(api.getStatus().anchor, 'found', 'a composer press marks the anchor as found')
 assert.equal(api.getStatus().lastKey.decision, 'newline', 'a line break replay is recorded')
 assert.equal(api.getStatus().lastKey.gesture, 'enter')
+assert.equal(api.getStatus().lastKey.chord, 'Enter')
 press(makeComposer(), { ctrlKey: true })
 assert.equal(api.getStatus().lastKey.decision, 'steer')
 press(makeComposer(), { shiftKey: true })
 assert.equal(api.getStatus().lastKey.decision, 'queue')
-press(makeComposer(), { altKey: true })
-assert.equal(api.getStatus().lastKey.decision, 'reserved', 'Alt+Enter is left to the composer')
-assert.equal(api.getStatus().lastKey.gesture, null, 'a reserved chord records no gesture')
 press(makeComposer({ editable: false }))
 assert.equal(api.getStatus().lastKey.decision, 'readonly')
 assert.equal(api.getStatus().composers, 0, 'no composer in the stub document')
 mount({ preset: 'dsh' })
 press(makeComposer())
 assert.equal(fakeWindow.__dshEnterNewline.getStatus().lastKey.decision, 'preset-dsh')
+
+// A disabled key is visible as its own decision.
+mount({ disabled: { enter: true, ctrlEnter: false, shiftEnter: false } })
+press(makeComposer())
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().lastKey.decision, 'disabled')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().disabled.enter, true)
 
 // Disabling the plugin removes the API again.
 const disposed = mount()
@@ -729,7 +944,16 @@ assert.deepEqual(rows.map(el => elementsOf(el, 'option').map(option => textOf(op
   ['换行', '插话发送', '排队发送'],
 ])
 
-// Save starts disabled and grey while the draft equals the saved map.
+// Each row carries its own key, a disable switch, and a record button.
+const checkboxes = pageTree => elementsOf(pageTree, 'input').filter(el => el.props.type === 'checkbox')
+const recordButtons = pageTree => buttons(pageTree).filter(el => textOf(el) === '录制' || textOf(el) === '请按键… (Esc 取消)')
+assert.equal(checkboxes(tree).length, 3, 'one disable switch per row')
+assert.deepEqual(checkboxes(tree).map(el => el.props.checked), [false, false, false])
+assert.equal(recordButtons(tree).length, 3, 'one record button per row')
+assert.ok(textOf(tree).includes('Enter'), 'the row shows its own key')
+assert.equal(textOf(tree).includes('已停用'), false, 'nothing is off by default')
+
+// Save starts disabled and grey while the draft equals the saved document.
 const saveButton = pageTree => button(pageTree, '保存')
 assert.equal(saveButton(tree).props.disabled, true, 'save is disabled without changes')
 assert.equal(saveButton(tree).props.style.background, 'var(--dsw-alias-bg-module-platform)', 'disabled save is grey')
@@ -740,13 +964,18 @@ tree = suite.render()
 assert.equal(saveButton(tree).props.disabled, false, 'save is enabled after a change')
 assert.ok(
   textOf(tree).includes('当前生效: Enter = 换行 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 排队发送'),
-  'the live line keeps describing the saved map',
+  'the in-effect line keeps describing the saved document',
 )
-assert.ok(textOf(tree).includes('未保存: Enter = 插话发送'), 'the draft line names the edited mapping')
+// The draft line groups by action: both rows that now steer are named on the
+// one "插话发送" segment, and nothing claims to break the line any more.
+assert.ok(
+  textOf(tree).includes('未保存: Enter, Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 排队发送 (保存后生效)'),
+  'the draft line lists the keys of each action, comma separated',
+)
 rows[0].props.onChange({ target: { value: 'newline' } })
 tree = suite.render()
 assert.equal(textOf(tree).includes('未保存: '), false, 'reverting the draft drops the draft line')
-assert.equal(saveButton(tree).props.disabled, true, 'reverting to the saved map disables save again')
+assert.equal(saveButton(tree).props.disabled, true, 'reverting to the saved document disables save again')
 
 // All-newline is refused on Save, and nothing is persisted.
 for (const el of rows) el.props.onChange({ target: { value: 'newline' } })
@@ -755,7 +984,7 @@ assert.equal(textOf(tree).includes(dict['error.allNewline']), false, 'no warning
 button(tree, '保存').props.onClick()
 tree = suite.render()
 assert.ok(textOf(tree).includes(dict['error.allNewline']), 'the refusal survives the render')
-assert.equal(storage.has(STORAGE_KEY), false, 'refused save writes nothing')
+assert.equal(storage.has(CONFIG_KEY), false, 'refused save writes nothing')
 
 // A usable map saves, persists and reports success.
 const valid = ['steer', 'queue', 'newline']
@@ -765,13 +994,19 @@ assert.equal(saveButton(tree).props.disabled, false, 'dirty map arms save')
 button(tree, '保存').props.onClick()
 tree = suite.render()
 assert.ok(statusTexts(tree).includes(dict['status.saved']), 'saved status appears')
-assert.deepEqual(JSON.parse(storage.get(STORAGE_KEY)), { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' })
-assert.ok(textOf(tree).includes('当前生效: Enter = 插话发送 · Ctrl/Cmd+Enter = 排队发送 · Shift+Enter = 换行'))
+assert.deepEqual(storedConfig(), {
+  preset: 'plugin',
+  bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
+  disabled: { enter: false, ctrlEnter: false, shiftEnter: false },
+  extras: { enter: [], ctrlEnter: [], shiftEnter: [] },
+}, 'one document, one key')
+assert.ok(textOf(tree).includes('当前生效: Shift+Enter = 换行 · Enter = 插话发送 · Ctrl/Cmd+Enter = 排队发送'))
 assert.equal(textOf(tree).includes('未保存: '), false, 'saving clears the draft line')
-assert.equal(saveButton(tree).props.disabled, true, 'a saved map disables save again')
-assert.ok(logs.info.some(args => args[1] === 'bindings saved'), 'save logs the new bindings')
+assert.equal(saveButton(tree).props.disabled, true, 'a saved document disables save again')
+assert.ok(logs.info.some(args => args[1] === 'configuration saved'), 'save logs the document')
+assert.equal(storage.has(LEGACY_BINDINGS_KEY), false, 'the old keys are never written')
 
-// Discard returns the draft to the saved map.
+// Discard returns the draft to the saved document.
 selects(tree)[0].props.onChange({ target: { value: 'newline' } })
 tree = suite.render()
 assert.equal(saveButton(tree).props.disabled, false, 'discard target is dirty')
@@ -780,9 +1015,37 @@ tree = suite.render()
 assert.deepEqual(selects(tree).map(el => el.props.value), ['steer', 'queue', 'newline'])
 assert.equal(statusTexts(tree).includes(dict['status.saved']), false, 'discard clears the saved status')
 
+// --- the disable switch ----------------------------------------------------
+checkboxes(tree)[0].props.onChange({ target: { checked: true } })
+tree = suite.render()
+assert.equal(saveButton(tree).props.disabled, false, 'disabling a key is a draft change')
+const mutedKey = elementsOf(tree, 'kbd')[0]
+assert.equal(mutedKey.props.style.textDecoration, 'line-through', 'the row strikes its own key through')
+assert.equal(
+  textOf(tree).includes('这个键在输入框内不再有任何作用'),
+  false,
+  'the switch states itself without a paragraph',
+)
+// The draft line groups by action and simply stops naming the disabled key:
+// its steer row has no key left, and "queue" is carried by the Ctrl+Enter row.
+assert.ok(
+  textOf(tree).includes('未保存: Shift+Enter = 换行 · Ctrl/Cmd+Enter = 排队发送 (保存后生效)'),
+  'a disabled key disappears from the summary instead of being listed as off',
+)
+button(tree, '保存').props.onClick()
+tree = suite.render()
+assert.equal(storedConfig().disabled.enter, true, 'the switch is saved in the document')
+assert.equal(storedConfig().bindings.enter, 'steer', 'and the action is kept, so turning it back on restores it')
+assert.ok(
+  textOf(tree).includes('当前生效: Shift+Enter = 换行 · Ctrl/Cmd+Enter = 排队发送'),
+  'the in-effect line reports the keys that actually work',
+)
+press(makeComposer())
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().lastKey.decision, 'disabled', 'and Enter does nothing')
+
 // --- preset switching ------------------------------------------------------
 radio(tree, '默认配置').props.onClick()
-assert.equal(storage.get(PRESET_KEY), 'dsh', 'switching preset persists immediately')
+assert.equal(storedConfig().preset, 'dsh', 'switching preset persists immediately')
 tree = suite.render()
 assert.equal(selects(tree).length, 0, 'the plugin-preset selects are hidden')
 assert.equal(button(tree, '保存'), undefined)
@@ -791,9 +1054,10 @@ assert.ok(textOf(tree).includes('当前生效: Enter = 排队发送 · Ctrl/Cmd+
 assert.ok(!event.defaultPrevented, 'the default preset takes effect without a save')
 
 radio(tree, '插件配置').props.onClick()
-assert.equal(storage.get(PRESET_KEY), 'plugin')
+assert.equal(storedConfig().preset, 'plugin')
 tree = suite.render()
 assert.deepEqual(selects(tree).map(el => el.props.value), ['steer', 'queue', 'newline'], 'the saved map returns')
+assert.deepEqual(checkboxes(tree).map(el => el.props.checked), [true, false, false], 'and so does the switch')
 
 // --- busy-Enter drives the default-configuration summary -------------------
 suite = mountPage({ preset: 'dsh', busyEnter: 'steer' })
@@ -804,6 +1068,45 @@ suite = mountPage({ preset: 'dsh', busyEnter: undefined })
 tree = suite.render()
 dict = suite.dict
 assert.ok(textOf(tree).includes('当前生效: Enter = 排队发送 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 换行'))
+
+// --- the status summary groups keys by action ------------------------------
+// The rows are not translated one by one: the line names the keys that still
+// work, grouped by what they do. This is the case from the report — Enter off,
+// one recorded chord on that row.
+suite = mountPage()
+tree = suite.render()
+dict = suite.dict
+checkboxes(tree)[0].props.onChange({ target: { checked: true } })
+tree = suite.render()
+buttons(tree).filter(el => textOf(el) === '录制')[0].props.onClick()
+tree = suite.render()
+press(makeComposer(), { ctrlKey: true, shiftKey: true, key: 'q' })
+tree = suite.render()
+assert.ok(
+  textOf(tree).includes('未保存: Ctrl+Shift+Q = 换行 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 排队发送 (保存后生效)'),
+  'the draft line names the recorded chord in place of the disabled key',
+)
+assert.equal(textOf(tree).includes('已停用'), false, 'a disabled key is not spelled out in the summary')
+assert.ok(textOf(tree).includes('当前生效: Enter = 换行'), 'the saved line is still shown above the draft')
+
+// Two rows sharing an action are listed together, and a row with two keys uses
+// a comma; the groups follow the action order, not the row order.
+suite = mountPage({
+  disabled: { enter: true, ctrlEnter: false, shiftEnter: false },
+  extras: { enter: ['Ctrl+Shift+Q'], ctrlEnter: [], shiftEnter: ['Alt+Enter'] },
+})
+tree = suite.render()
+dict = suite.dict
+assert.ok(
+  textOf(tree).includes('当前生效: Ctrl+Shift+Q = 换行 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter, Alt+Enter = 排队发送'),
+  'keys sharing an action are comma separated, and a disabled key is omitted',
+)
+
+// A document with no usable key says so instead of rendering an empty line.
+suite = mountPage({ disabled: { enter: true, ctrlEnter: true, shiftEnter: true } })
+tree = suite.render()
+dict = suite.dict
+assert.ok(textOf(tree).includes(`当前生效: ${dict['status.none']}`), 'no keys at all is stated')
 
 // --- restore the plugin default --------------------------------------------
 suite = mountPage()
@@ -817,20 +1120,28 @@ assert.equal(restoreButton(tree).props.disabled, false, 'a non-default draft arm
 restoreButton(tree).props.onClick()
 tree = suite.render()
 assert.deepEqual(selects(tree).map(el => el.props.value), ['newline', 'steer', 'queue'], 'restore writes the plugin default')
-assert.deepEqual(JSON.parse(storage.get(STORAGE_KEY)), { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' }, 'restore persists immediately')
+assert.deepEqual(storedConfig(), defaultConfig(), 'restore persists the whole factory document')
+assert.deepEqual(checkboxes(tree).map(el => el.props.checked), [false, false, false], 'restore also turns the switches back on')
 assert.equal(restoreButton(tree).props.disabled, true, 'restore disables again')
 assert.ok(statusTexts(tree).includes(dict['status.saved']), 'restore reports saved')
 
-suite = mountPage({ bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' } })
+suite = mountPage({
+  bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
+  disabled: { enter: true, ctrlEnter: false, shiftEnter: false },
+  extras: { enter: [], ctrlEnter: ['Alt+Enter'], shiftEnter: [] },
+})
 tree = suite.render()
 dict = suite.dict
-assert.equal(restoreButton(tree).props.disabled, false, 'a non-default saved map arms restore')
+assert.equal(restoreButton(tree).props.disabled, false, 'a non-default saved document arms restore')
 restoreButton(tree).props.onClick()
 tree = suite.render()
-assert.deepEqual(JSON.parse(storage.get(STORAGE_KEY)), { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' }, 'restore from a saved map')
+assert.deepEqual(storedConfig(), defaultConfig(), 'restore from a saved document clears chords and switches too')
 
 // --- export / import -------------------------------------------------------
-suite = mountPage()
+suite = mountPage({
+  extras: { enter: [], ctrlEnter: [], shiftEnter: ['Alt+Enter'] },
+  disabled: { enter: true, ctrlEnter: false, shiftEnter: false },
+})
 tree = suite.render()
 dict = suite.dict
 button(tree, '导出').props.onClick()
@@ -839,55 +1150,61 @@ const textareas = elementsOf(tree, 'textarea')
 assert.equal(textareas.length, 1, 'the export textarea renders')
 const exportedDoc = JSON.parse(textareas[0].props.value)
 assert.deepEqual(exportedDoc, {
-  plugin: 'dsh-enter-newline',
-  format: 1,
   preset: 'plugin',
   bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
-})
+  disabled: { enter: true, ctrlEnter: false, shiftEnter: false },
+  extras: { enter: [], ctrlEnter: [], shiftEnter: ['Alt+Enter'] },
+}, 'the export is the stored document itself: no envelope, no version field')
 
-// Import an envelope with the default preset + a valid map.
-const envelope = JSON.stringify({
-  plugin: 'dsh-enter-newline',
-  format: 1,
+// Import the same document with another preset and map.
+const imported = JSON.stringify({
   preset: 'dsh',
   bindings: { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' },
+  disabled: { enter: false, ctrlEnter: false, shiftEnter: true },
+  extras: { enter: ['Ctrl+E'], ctrlEnter: [], shiftEnter: [] },
 })
-elementsOf(tree, 'textarea')[0].props.onChange({ target: { value: envelope } })
+elementsOf(tree, 'textarea')[0].props.onChange({ target: { value: imported } })
 tree = suite.render()
 button(tree, '导入').props.onClick()
 tree = suite.render()
-assert.equal(storage.get(PRESET_KEY), 'dsh', 'import applies the preset')
-assert.deepEqual(JSON.parse(storage.get(STORAGE_KEY)), { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' })
+assert.deepEqual(storedConfig(), JSON.parse(imported), 'import writes the document as it was given')
 assert.ok(textOf(tree).includes(dict['io.imported']))
 ;({ event } = press(makeComposer()))
 assert.ok(!event.defaultPrevented, 'the imported default preset is live')
-
-// Import a bare map keeps the current preset.
 radio(tree, '插件配置').props.onClick()
 tree = suite.render()
-elementsOf(tree, 'textarea')[0].props.onChange({
-  target: { value: JSON.stringify({ enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' }) },
-})
-tree = suite.render()
-button(tree, '导入').props.onClick()
-tree = suite.render()
-assert.equal(storage.get(PRESET_KEY), 'plugin', 'a bare map does not change the preset')
-assert.deepEqual(JSON.parse(storage.get(STORAGE_KEY)), { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' })
+assert.deepEqual(checkboxes(tree).map(el => el.props.checked), [false, false, true], 'the imported switches are visible')
+assert.ok(textOf(tree).includes('Ctrl+E'), 'the imported chord is shown as a chip')
 
 // Invalid imports are refused and write nothing.
-const before = storage.get(STORAGE_KEY)
-for (const [bad, key] of [
+const before = storage.get(CONFIG_KEY)
+const refused = [
   ['not json', 'io.badJson'],
-  [JSON.stringify({ format: 2, bindings: { enter: 'newline' } }), 'io.badFormat'],
-  [JSON.stringify({ plugin: 'someone-else', format: 1, bindings: { enter: 'newline' } }), 'io.badPlugin'],
-  [JSON.stringify({ plugin: 'dsh-enter-newline', format: 1, bindings: { enter: 'steer', ctrlEnter: 'steer', shiftEnter: 'steer' } }), 'error.noNewline'],
-]) {
+  ['[]', 'io.badJson'],
+  // The 1.5 envelope is gone: this shape has no such fields.
+  [JSON.stringify({ plugin: 'dsh-enter-newline', format: 1, preset: 'plugin', bindings: { enter: 'newline' } }), 'io.badShape'],
+  // A bare map is no longer accepted either.
+  [JSON.stringify({ enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' }), 'io.badShape'],
+  // Missing a field, and an extra field.
+  [JSON.stringify({ preset: 'plugin', bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' }, disabled: { enter: false, ctrlEnter: false, shiftEnter: false } }), 'io.badShape'],
+  [JSON.stringify({ ...JSON.parse(imported), extra: 1 }), 'io.badShape'],
+  // A wrong type inside a field.
+  [JSON.stringify({ ...JSON.parse(imported), disabled: { enter: false, ctrlEnter: false, shiftEnter: 'no' } }), 'io.badShape'],
+  // A chord the recorder would never allow.
+  [JSON.stringify({ ...JSON.parse(imported), extras: { enter: ['q'], ctrlEnter: [], shiftEnter: [] } }), 'error.printable'],
+  // The same chord twice.
+  [JSON.stringify({ ...JSON.parse(imported), disabled: { enter: false, ctrlEnter: false, shiftEnter: false }, extras: { enter: ['Alt+Enter'], ctrlEnter: ['alt+enter'], shiftEnter: [] } }), 'error.duplicate'],
+  // No line break left, and then no send left.
+  [JSON.stringify({ ...JSON.parse(imported), bindings: { enter: 'steer', ctrlEnter: 'steer', shiftEnter: 'steer' }, disabled: { enter: false, ctrlEnter: false, shiftEnter: false }, extras: { enter: [], ctrlEnter: [], shiftEnter: [] } }), 'error.noNewline'],
+  [JSON.stringify({ ...JSON.parse(imported), bindings: { enter: 'newline', ctrlEnter: 'newline', shiftEnter: 'newline' }, disabled: { enter: false, ctrlEnter: false, shiftEnter: false }, extras: { enter: [], ctrlEnter: [], shiftEnter: [] } }), 'error.allNewline'],
+]
+for (const [bad, key] of refused) {
   elementsOf(tree, 'textarea')[0].props.onChange({ target: { value: bad } })
   tree = suite.render()
   button(tree, '导入').props.onClick()
   tree = suite.render()
   assert.ok(textOf(tree).includes(dict[key]), `import reports ${key}`)
-  assert.equal(storage.get(STORAGE_KEY), before, 'refused import writes nothing')
+  assert.equal(storage.get(CONFIG_KEY), before, 'refused import writes nothing')
 }
 
 // Copy without a clipboard API reports the failure instead of lying.
@@ -907,10 +1224,34 @@ assert.equal(diagnostic.version, pkg.version)
 assert.ok(textOf(tree).includes(dict['io.copyFailed']), 'no clipboard: the JSON lands in the box for manual copy')
 
 // --- parse/build helpers ---------------------------------------------------
-assert.deepEqual(first.plugin.__test.parseImportDocument('null'), { error: 'io.badJson' })
-assert.deepEqual(first.plugin.__test.parseImportDocument('[]'), { error: 'io.badJson' })
-assert.equal(first.plugin.__test.parseImportDocument(JSON.stringify({ enter: 'newline' })).bindings.enter, 'newline')
-assert.equal(first.plugin.__test.buildExportDocument().includes('"plugin": "dsh-enter-newline"'), true)
+mount()
+const exportedOnce = JSON.parse(t.buildExportDocument())
+assert.deepEqual(exportedOnce, defaultConfig(), 'the export document is the stored shape')
+assert.equal(JSON.stringify(exportedOnce).includes('format'), false, 'no format field')
+assert.deepEqual(t.parseImportDocument('null'), { error: 'io.badJson' })
+assert.deepEqual(t.parseImportDocument('[]'), { error: 'io.badJson' })
+assert.deepEqual(
+  t.parseImportDocument(JSON.stringify({ enter: 'newline' })),
+  { error: 'io.badShape' },
+  'the pre-1.6 bare map is refused',
+)
+assert.deepEqual(t.parseImportDocument(JSON.stringify(exportedOnce)).config, defaultConfig(), 'the export round-trips')
+assert.deepEqual(
+  t.parseImportDocument(JSON.stringify({
+    ...defaultConfig(),
+    disabled: { enter: false, ctrlEnter: false, shiftEnter: true },
+    extras: { enter: [], ctrlEnter: ['Alt+Enter'], shiftEnter: [] },
+  })).config.disabled,
+  { enter: false, ctrlEnter: false, shiftEnter: true },
+)
+// Non-canonical spelling in a hand-written file is canonicalized, not refused.
+assert.deepEqual(
+  t.parseImportDocument(JSON.stringify({
+    ...defaultConfig(),
+    extras: { enter: [], ctrlEnter: ['alt+enter'], shiftEnter: [] },
+  })).config.extras,
+  { enter: [], ctrlEnter: ['Alt+Enter'], shiftEnter: [] },
+)
 
 // --- icon ------------------------------------------------------------------
 const iconTree = icon.component({ size: 20, active: true })
@@ -1086,15 +1427,31 @@ assert.equal(sideModeOf().follow, true)
 assert.equal(sideModeOf().mode, 'mod-enter')
 
 // --- Host settings (one shared configuration per profile) -------------------
-const HOST_MIGRATED_KEY = first.plugin.__test.HOST_MIGRATED_KEY
 assert.equal(first.plugin.__test.HOST_NS, 'composer-enter-newline', 'the namespace is the Loader entry id')
 
-// A served row that already carries user fields is the source of truth, and
-// the browser copy becomes its cache.
+// The Host document is flat (the four fields since 1.5 plus the two added
+// here); the browser cache and the export file nest the actions under
+// `bindings`. One document, one key, no migration.
+const hostValue = (patch = {}) => ({
+  preset: 'plugin',
+  enter: 'newline',
+  ctrlEnter: 'steer',
+  shiftEnter: 'queue',
+  disabled: { enter: false, ctrlEnter: false, shiftEnter: false },
+  extras: { enter: [], ctrlEnter: [], shiftEnter: [] },
+  ...patch,
+})
+
+// A served row is the source of truth, and the browser copy becomes its cache.
 let hosted = mountPage({
   bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
   host: {
-    value: { preset: 'plugin', enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' },
+    value: hostValue({
+      enter: 'queue',
+      ctrlEnter: 'newline',
+      disabled: { enter: true, ctrlEnter: false, shiftEnter: false },
+      extras: { enter: [], ctrlEnter: ['Alt+Enter'], shiftEnter: [] },
+    }),
     user: { enter: 'queue' },
   },
 })
@@ -1105,19 +1462,43 @@ dict = hosted.dict
 assert.equal(api.getStatus().host, 'synced', 'a ready row is synced')
 assert.equal(api.getStatus().storage, 'host', 'the Host holds the configuration now')
 assert.deepEqual(api.getStatus().bindings, { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' }, 'the Host map is live')
+assert.deepEqual(api.getStatus().disabled, { enter: true, ctrlEnter: false, shiftEnter: false }, 'the Host switches are live')
+assert.deepEqual(api.getStatus().extras.ctrlEnter, ['Alt+Enter'], 'the Host chords are live')
 assert.equal(api.getStatus().hostRevision, 1, 'the snapshot revision is reported')
-assert.deepEqual(
-  JSON.parse(storage.get(STORAGE_KEY)),
-  { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' },
-  'the Host value is mirrored into the browser cache',
-)
-assert.equal(hosted.hostForm.calls.length, 0, 'a document with user fields is never migrated into')
+assert.deepEqual(storedConfig(), {
+  preset: 'plugin',
+  bindings: { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' },
+  disabled: { enter: true, ctrlEnter: false, shiftEnter: false },
+  extras: { enter: [], ctrlEnter: ['Alt+Enter'], shiftEnter: [] },
+}, 'the Host document is mirrored into the browser cache')
+assert.equal(hosted.hostForm.calls.length, 0, 'adopting a document never writes one')
 assert.ok(textOf(tree).includes(dict['storage.host']), 'the page says where the configuration lives')
+// Enter is off in that document, so the key does nothing at all.
 ;({ event, replay } = press(makeComposer()))
-assert.ok(event.defaultPrevented, 'the Host map drives the composer')
-assert.equal(replay.shiftKey, false, 'Enter follows the Host mapping')
+assert.ok(event.defaultPrevented, 'the adopted disabled key is swallowed')
+assert.equal(replay, undefined)
+assert.equal(api.getStatus().lastKey.decision, 'disabled')
+// Enter directly in a 1.5 document without the new fields: defaults fill in.
+let legacyDoc = mountPage({
+  host: {
+    value: { preset: 'plugin', enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'queue' },
+    user: { enter: 'queue' },
+  },
+})
+await wait(0)
+assert.deepEqual(
+  fakeWindow.__dshEnterNewline.getStatus().disabled,
+  { enter: false, ctrlEnter: false, shiftEnter: false },
+  'a four-field document resolves the switches to their defaults',
+)
+assert.deepEqual(
+  fakeWindow.__dshEnterNewline.getStatus().extras,
+  { enter: [], ctrlEnter: [], shiftEnter: [] },
+  'and the chords to none',
+)
+assert.equal(legacyDoc.hostForm.calls.length, 0, 'reading an old document writes nothing')
 
-// An unavailable row falls back to the browser copy, exactly like 1.4.0.
+// An unavailable row falls back to the browser copy.
 let fallback = mountPage({
   bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
   host: { status: 'unavailable' },
@@ -1132,58 +1513,130 @@ assert.deepEqual(api.getStatus().bindings, { enter: 'steer', ctrlEnter: 'queue',
 assert.ok(textOf(tree).includes(dict['storage.localOnly']), 'the page admits it is browser-local')
 assert.equal(fallback.hostForm.calls.length, 0, 'no write is attempted without a served row')
 
-// A first run with an empty document hands this browser's values over once.
-storage.delete(HOST_MIGRATED_KEY)
-let migrating = mountPage({
-  bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
+// --- the one compatibility read: seeding the new key from the old ones -----
+// `:config` absent + the two 1.5 keys present: derive the document once and
+// write it under the new key. This is what keeps an upgrade showing the user's
+// own configuration before the Host answers.
+mount({ legacy: { bindings: { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'newline' }, preset: 'dsh' } })
+assert.deepEqual(storedConfig(), {
   preset: 'dsh',
-  host: { value: undefined },
-})
-await wait(0)
-api = fakeWindow.__dshEnterNewline
-assert.equal(migrating.hostForm.calls.length, 1, 'exactly one migration write')
-const migratedOps = migrating.hostForm.calls[0]
-assert.deepEqual(migratedOps.map(op => op.path.join('.')), ['preset', 'enter', 'ctrlEnter', 'shiftEnter'])
-assert.deepEqual(migratedOps.map(op => op.value), ['dsh', 'steer', 'queue', 'newline'], 'the browser values move over as they are')
-assert.equal(storage.get(HOST_MIGRATED_KEY), '1', 'the migration is marked')
-assert.equal(api.getStatus().host, 'synced')
-assert.equal(api.getStatus().preset, 'dsh', 'the migrated preset is live')
+  bindings: { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'newline' },
+  disabled: { enter: false, ctrlEnter: false, shiftEnter: false },
+  extras: { enter: [], ctrlEnter: [], shiftEnter: [] },
+}, 'the old keys seed the new document')
+assert.deepEqual(fakeWindow.__dshEnterNewline.getStatus().bindings, { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'newline' })
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().preset, 'dsh')
+assert.equal(storage.has(LEGACY_BINDINGS_KEY), true, 'the old keys are left alone')
 
-// The marker makes it one-shot: a second start sends nothing.
-let settled = mountPage({
-  bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
-  preset: 'dsh',
-  host: { value: undefined },
+// A corrupt cache falls back to the seed instead of the factory defaults.
+storage.set(CONFIG_KEY, '{not json')
+const seededAgain = mount({ legacy: { bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' } } })
+assert.equal(
+  fakeWindow.__dshEnterNewline.getStatus().bindings.enter,
+  'steer',
+  'a corrupt document is replaced by the seeded one',
+)
+assert.equal(seededAgain.hostForm, null)
+
+// Once `:config` exists the old keys are ignored completely.
+mount({
+  config: {
+    preset: 'plugin',
+    bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+    disabled: { enter: false, ctrlEnter: false, shiftEnter: false },
+    extras: { enter: [], ctrlEnter: [], shiftEnter: [] },
+  },
+  legacy: { bindings: { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' }, preset: 'dsh' },
+})
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().bindings.enter, 'newline', 'the document wins over the seed')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().preset, 'plugin')
+
+// Seeding never writes the Host, even when a row is served and ready.
+let seededHost = mountPage({
+  legacy: { bindings: { enter: 'queue', ctrlEnter: 'newline', shiftEnter: 'newline' } },
+  host: { value: hostValue({ enter: 'queue' }), user: { enter: 'queue' } },
 })
 await wait(0)
-assert.equal(settled.hostForm.calls.length, 0, 'a marked browser never migrates twice')
+assert.equal(seededHost.hostForm.calls.length, 0, 'a seed is local; the Host is only read')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().preset, 'plugin', 'the served document still wins once it arrives')
+
+// The first snapshot may still be loading; the page says so instead of
+// claiming either store.
+let loading = mountPage({ host: { status: 'loading' } })
+await wait(0)
+tree = loading.render()
+dict = loading.dict
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'local')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().storage, 'local')
+assert.ok(textOf(tree).includes(dict['storage.hostWaiting']), 'the page reports the pending read')
+loading.hostForm.emit({
+  status: 'ready',
+  value: hostValue({ preset: 'dsh' }),
+  revision: 3,
+})
+tree = loading.render()
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().preset, 'dsh', 'the ready snapshot is adopted')
+
+// A save made before the first snapshot arrived still reaches the document
+// instead of being overwritten by the older value the snapshot carries.
+let early = mountPage({ bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' }, host: { status: 'loading' } })
+await wait(0)
+tree = early.render()
+dict = early.dict
+selects(tree)[1].props.onChange({ target: { value: 'queue' } })
+tree = early.render()
+button(tree, '保存').props.onClick()
+await wait(0)
+assert.equal(early.hostForm.calls.length, 0, 'nothing is written while the Host is still loading')
+early.hostForm.emit({
+  status: 'ready',
+  value: hostValue({ enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' }),
+  revision: 4,
+})
+await wait(0)
+assert.equal(early.hostForm.calls.length, 1, 'the pre-answer save is written once the row is ready')
+assert.deepEqual(
+  early.hostForm.calls[0].map(op => op.path.join('.')),
+  ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras'],
+  'one mutation carries the whole document',
+)
 assert.deepEqual(
   fakeWindow.__dshEnterNewline.getStatus().bindings,
-  { enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' },
-  'the browser values stay live',
+  { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' },
+  'the earlier save is not undone by the stale snapshot',
 )
+assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
 
-// Saving writes all four fields to the Host in one mutation.
-storage.set(HOST_MIGRATED_KEY, '1')
+// Saving writes the whole document: preset, three actions, switches, chords.
 hosted = mountPage({
-  bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
   host: {
-    value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
+    value: hostValue({ enter: 'newline' }),
     user: { enter: 'newline' },
   },
 })
 await wait(0)
 tree = hosted.render()
 dict = hosted.dict
-const writesBeforeSave = hosted.hostForm.calls.length
 selects(tree)[1].props.onChange({ target: { value: 'queue' } })
 tree = hosted.render()
+checkboxes(tree)[2].props.onChange({ target: { checked: true } })
+tree = hosted.render()
+const writesBeforeSave = hosted.hostForm.calls.length
 button(tree, '保存').props.onClick()
 await wait(0)
 assert.equal(hosted.hostForm.calls.length, writesBeforeSave + 1, 'one mutation per save')
-assert.deepEqual(hosted.hostForm.calls.at(-1).map(op => op.value), ['plugin', 'newline', 'queue', 'queue'])
+const saveOps = hosted.hostForm.calls.at(-1)
+assert.deepEqual(saveOps.map(op => op.path.join('.')), ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras'])
+assert.deepEqual(saveOps.map(op => op.value), [
+  'plugin',
+  'newline',
+  'queue',
+  'queue',
+  { enter: false, ctrlEnter: false, shiftEnter: true },
+  { enter: [], ctrlEnter: [], shiftEnter: [] },
+])
 assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
-assert.equal(fakeWindow.__dshEnterNewline.getStatus().storage, 'host')
 
 // Switching presets reaches the document too, coalesced into one write.
 radio(tree, '默认配置').props.onClick()
@@ -1194,11 +1647,7 @@ assert.equal(fakeWindow.__dshEnterNewline.getStatus().preset, 'dsh')
 // A refused Host write keeps the local value and says so; the optimistic
 // "Saved" stays because the local save really did happen.
 let rejecting = mountPage({
-  bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
-  host: {
-    value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
-    user: { enter: 'newline' },
-  },
+  host: { value: hostValue({ enter: 'newline' }), user: { enter: 'newline' } },
 })
 await wait(0)
 rejecting.hostForm.accept = false
@@ -1216,7 +1665,7 @@ assert.deepEqual(
   { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' },
   'a refused write does not roll the local value back',
 )
-assert.deepEqual(JSON.parse(storage.get(STORAGE_KEY)), { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' }, 'the browser copy keeps it')
+assert.equal(storedConfig().bindings.ctrlEnter, 'queue', 'the browser copy keeps it')
 assert.ok(textOf(tree).includes(dict['storage.hostRejected']), 'the page reports the refusal')
 
 // A transport failure is reported as offline, not as a refusal.
@@ -1233,10 +1682,7 @@ rejecting.hostForm.fail = false
 
 // Another browser's change is adopted live, without wiping an unsaved draft.
 let external = mountPage({
-  host: {
-    value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
-    user: { enter: 'newline' },
-  },
+  host: { value: hostValue({ enter: 'newline' }), user: { enter: 'newline' } },
 })
 await wait(0)
 tree = external.render()
@@ -1244,7 +1690,7 @@ dict = external.dict
 selects(tree)[0].props.onChange({ target: { value: 'steer' } })
 tree = external.render()
 external.hostForm.emit({
-  value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' },
+  value: hostValue({ ctrlEnter: 'queue' }),
   revision: 2,
 })
 tree = external.render()
@@ -1256,58 +1702,9 @@ assert.deepEqual(
 assert.equal(selects(tree)[0].props.value, 'steer', 'the unsaved draft survives the adoption')
 assert.ok(textOf(tree).includes('未保存: '), 'the draft line still marks the unsaved edit')
 
-// The first snapshot may still be loading; the page says so instead of
-// claiming either store.
-storage.set(HOST_MIGRATED_KEY, '1')
-let loading = mountPage({ host: { status: 'loading' } })
-await wait(0)
-tree = loading.render()
-dict = loading.dict
-assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'local')
-assert.equal(fakeWindow.__dshEnterNewline.getStatus().storage, 'local')
-assert.ok(textOf(tree).includes(dict['storage.hostWaiting']), 'the page reports the pending read')
-loading.hostForm.emit({
-  status: 'ready',
-  value: { preset: 'dsh', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
-  revision: 3,
-})
-tree = loading.render()
-assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
-assert.equal(fakeWindow.__dshEnterNewline.getStatus().preset, 'dsh', 'the ready snapshot is adopted')
-
-// A save made before the first snapshot arrived still reaches the document
-// instead of being overwritten by the older value the snapshot carries.
-storage.set(HOST_MIGRATED_KEY, '1')
-let early = mountPage({ bindings: { enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' }, host: { status: 'loading' } })
-await wait(0)
-tree = early.render()
-dict = early.dict
-selects(tree)[1].props.onChange({ target: { value: 'queue' } })
-tree = early.render()
-button(tree, '保存').props.onClick()
-await wait(0)
-assert.equal(early.hostForm.calls.length, 0, 'nothing is written while the Host is still loading')
-early.hostForm.emit({
-  status: 'ready',
-  value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
-  revision: 4,
-})
-await wait(0)
-assert.equal(early.hostForm.calls.length, 1, 'the pre-answer save is written once the row is ready')
-assert.deepEqual(early.hostForm.calls[0].map(op => op.value), ['plugin', 'newline', 'queue', 'queue'])
-assert.deepEqual(
-  fakeWindow.__dshEnterNewline.getStatus().bindings,
-  { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'queue' },
-  'the earlier save is not undone by the stale snapshot',
-)
-assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
-
-// Importing a map and a preset reaches the document as ONE mutation.
+// Importing a document reaches the Host as ONE mutation.
 let importing = mountPage({
-  host: {
-    value: { preset: 'plugin', enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' },
-    user: { enter: 'newline' },
-  },
+  host: { value: hostValue({ enter: 'newline' }), user: { enter: 'newline' } },
 })
 await wait(0)
 tree = importing.render()
@@ -1315,10 +1712,10 @@ const writesBeforeImport = importing.hostForm.calls.length
 elementsOf(tree, 'textarea')[0].props.onChange({
   target: {
     value: JSON.stringify({
-      plugin: 'dsh-enter-newline',
-      format: 1,
       preset: 'dsh',
       bindings: { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'steer' },
+      disabled: { enter: false, ctrlEnter: true, shiftEnter: false },
+      extras: { enter: [], ctrlEnter: [], shiftEnter: ['Alt+Enter'] },
     }),
   },
 })
@@ -1326,7 +1723,154 @@ tree = importing.render()
 button(tree, '导入').props.onClick()
 await wait(0)
 assert.equal(importing.hostForm.calls.length, writesBeforeImport + 1, 'the import is one write, not two')
-assert.deepEqual(importing.hostForm.calls.at(-1).map(op => op.value), ['dsh', 'newline', 'queue', 'steer'])
+assert.deepEqual(importing.hostForm.calls.at(-1).map(op => op.value), [
+  'dsh',
+  'newline',
+  'queue',
+  'steer',
+  { enter: false, ctrlEnter: true, shiftEnter: false },
+  { enter: [], ctrlEnter: [], shiftEnter: ['Alt+Enter'] },
+])
+
+// --- the chord recorder ----------------------------------------------------
+// Recording is driven from the page: click a row's Record button, then the next
+// keydown anywhere becomes that row's chord. The plugin's own handler stands
+// down while the recorder is armed, so nothing is replayed or inserted.
+suite = mountPage({ busyEnter: 'queue' })
+tree = suite.render()
+dict = suite.dict
+const rowRecordButtons = pageTree => buttons(pageTree).filter(el => el.props.role !== 'radio'
+  && (textOf(el) === dict['chord.record'] || textOf(el) === dict['chord.recording']))
+assert.equal(rowRecordButtons(tree).length, 3)
+
+// Arm the Shift+Enter row and record Alt+Enter.
+rowRecordButtons(tree)[2].props.onClick()
+tree = suite.render()
+assert.equal(textOf(rowRecordButtons(tree)[2]), dict['chord.recording'], 'the armed row asks for a key')
+assert.equal(rowRecordButtons(tree)[0].props.disabled, undefined, 'other rows are not armed')
+const recordComposer = makeComposer()
+pressed = press(recordComposer, { altKey: true })
+assert.equal(recordComposer.events.length, 0, 'a captured chord never runs an action')
+assert.ok(pressed.event.defaultPrevented, 'the recorder swallows the keydown')
+assert.ok(pressed.event.propagationStopped)
+tree = suite.render()
+assert.ok(textOf(tree).includes('Alt+Enter'), 'the chord appears as a chip')
+assert.equal(textOf(rowRecordButtons(tree)[2]), dict['chord.record'], 'the recorder left the armed state')
+assert.equal(saveButton(tree).props.disabled, false, 'recording is a draft change')
+button(tree, '保存').props.onClick()
+tree = suite.render()
+assert.deepEqual(storedConfig().extras.shiftEnter, ['Alt+Enter'], 'the chord is saved in the row')
+// And it is live immediately after the save.
+pressed = press(makeComposer(), { altKey: true })
+assert.ok(pressed.event.defaultPrevented, 'the recorded chord is live')
+assert.equal(pressed.replay.key, 'Enter')
+
+// A second chord on the same row is appended in recording order.
+rowRecordButtons(tree)[2].props.onClick()
+tree = suite.render()
+press(makeComposer(), { ctrlKey: true, key: 'm' })
+tree = suite.render()
+assert.deepEqual(storedConfig().extras.shiftEnter, ['Alt+Enter'], 'the second chord is still a draft')
+button(tree, '保存').props.onClick()
+assert.deepEqual(storedConfig().extras.shiftEnter, ['Alt+Enter', 'Ctrl+M'], 'chords keep their order')
+
+// An already-used chord is refused, naming the row that owns it.
+rowRecordButtons(tree)[0].props.onClick()
+tree = suite.render()
+pressed = press(makeComposer(), { altKey: true })
+assert.ok(pressed.event.defaultPrevented)
+tree = suite.render()
+assert.ok(
+  textOf(tree).includes(dict['error.conflict'].replace('{row}', 'Shift+Enter')),
+  'a used chord is refused with the owning row',
+)
+assert.equal(textOf(rowRecordButtons(tree)[0]), dict['chord.record'], 'a refusal leaves the armed state')
+assert.equal(saveButton(tree).props.disabled, true, 'a refused recording changes no draft')
+assert.deepEqual(storedConfig().extras.enter, [], 'and writes nothing')
+
+// The browser-reserved chords are refused, with the reason.
+const refusedRecording = (init, key) => {
+  rowRecordButtons(tree)[0].props.onClick()
+  tree = suite.render()
+  press(makeComposer(), init)
+  tree = suite.render()
+  assert.ok(textOf(tree).includes(dict[key].replace('{chord}', formatChord(chordOf(init)))), `recording reports ${key}`)
+  assert.equal(textOf(rowRecordButtons(tree)[0]), dict['chord.record'], 'the refusal leaves the armed state')
+}
+refusedRecording({ ctrlKey: true, key: 'w' }, 'error.reserved')
+refusedRecording({ key: 'F5' }, 'error.reserved')
+refusedRecording({ key: 'q' }, 'error.printable')
+
+// Esc cancels silently: no error, no chord, and the recorder disarms.
+rowRecordButtons(tree)[1].props.onClick()
+tree = suite.render()
+press(makeComposer(), { key: 'Escape', keyCode: 27 })
+tree = suite.render()
+assert.equal(textOf(rowRecordButtons(tree)[1]), dict['chord.record'], 'Esc cancels the recording')
+assert.equal(textOf(tree).includes(dict['error.escape']), false, 'cancelling is not an error')
+assert.deepEqual(storedConfig().extras.ctrlEnter, [])
+
+// A Ctrl+Alt chord is allowed but warns about AltGr.
+rowRecordButtons(tree)[1].props.onClick()
+tree = suite.render()
+press(makeComposer(), { ctrlKey: true, altKey: true, key: 'e' })
+tree = suite.render()
+assert.ok(textOf(tree).includes(dict['warn.altgr'].replace('{chord}', 'Ctrl+Alt+E')), 'the AltGr risk is stated once')
+assert.equal(textOf(rowRecordButtons(tree)[1]), dict['chord.record'])
+button(tree, '保存').props.onClick()
+assert.deepEqual(storedConfig().extras.ctrlEnter, ['Ctrl+Alt+E'], 'the warned chord is still saved')
+
+// A removed chip is a draft change, and the key stops working after saving.
+tree = suite.render()
+const chipRemovers = pageTree => buttons(pageTree).filter(el => String(textOf(el)) === '×')
+assert.equal(chipRemovers(tree).length, 3, 'one remove button per recorded chord')
+const altGrChip = chipRemovers(tree).find(el => el.props['aria-label'] === '移除 Ctrl+Alt+E')
+assert.ok(altGrChip, 'the chip names the chord it removes')
+altGrChip.props.onClick()
+tree = suite.render()
+assert.equal(saveButton(tree).props.disabled, false, 'removing a chip is a draft change')
+button(tree, '保存').props.onClick()
+assert.deepEqual(storedConfig().extras.ctrlEnter, [], 'the removed chord is gone')
+pressed = press(makeComposer(), { ctrlKey: true, altKey: true, key: 'e' })
+assert.ok(!pressed.event.defaultPrevented, 'the removed chord is no longer intercepted')
+
+// A page that unmounts while armed leaves no capture listener behind.
+const armed = mountPage()
+let armedTree = armed.render()
+rowRecordButtons(armedTree)[0].props.onClick()
+armedTree = armed.render()
+assert.equal(listeners.filter(l => l.type === 'keydown').length, 2, 'the recorder adds its capture listener')
+for (const cleanup of [...hooks.cleanups].reverse()) cleanup()
+assert.equal(listeners.filter(l => l.type === 'keydown').length, 1, 'unmounting removes it again')
+assert.equal(hooks.cleanups.length > 0, true)
+
+// A chord recorded in this draft — not saved yet — already blocks other rows.
+suite = mountPage()
+tree = suite.render()
+dict = suite.dict
+rowRecordButtons(tree)[0].props.onClick()
+tree = suite.render()
+press(makeComposer(), { ctrlKey: true, key: 'e' })
+tree = suite.render()
+assert.equal(saveButton(tree).props.disabled, false, 'the draft chord is waiting to be saved')
+rowRecordButtons(tree)[1].props.onClick()
+tree = suite.render()
+press(makeComposer(), { ctrlKey: true, key: 'e' })
+tree = suite.render()
+assert.ok(
+  textOf(tree).includes(dict['error.conflict'].replace('{row}', 'Enter')),
+  'an unsaved draft chord already owns its key',
+)
+assert.equal(storage.has(CONFIG_KEY), false, 'and nothing reached storage')
+
+// Save, discard, restore and import all disarm a waiting recorder.
+rowRecordButtons(tree)[0].props.onClick()
+tree = suite.render()
+assert.equal(listeners.filter(l => l.type === 'keydown').length, 2, 'armed')
+button(tree, '放弃').props.onClick()
+tree = suite.render()
+assert.equal(listeners.filter(l => l.type === 'keydown').length, 1, 'discard disarms the recorder')
+assert.equal(textOf(rowRecordButtons(tree)[0]), dict['chord.record'])
 
 // --- storage failure is reported, then cleared once writes work again ------
 // Runs last: it leaves the fake store's setItem swapped out for two renders.

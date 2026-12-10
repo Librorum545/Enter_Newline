@@ -7,6 +7,15 @@
  *      plugin preset — Enter / Ctrl·Cmd+Enter / Shift·Enter are remapped to
  *        line break / steer / queue (each gesture editable on the page).
  *
+ *    Since 1.6 each of those three rows can carry any number of RECORDED extra
+ *    chords that perform the row's action, and the row's own original key can
+ *    be turned off (swallowed inside the composer, never falling back to DSH).
+ *    The live lookup is one map: canonical chord → action, or the disabled
+ *    sentinel. Its keys are recorded by pressing them, so nothing is limited to
+ *    the three gestures: what keeps the map sane is a client-side conflict
+ *    check (duplicates, browser/OS reserved chords, bare printable keys, Esc)
+ *    rather than a whitelist. The Host only guarantees the string type.
+ *
  *    Every plugin-preset gesture resolves to one of three actions: insert a
  *    line break, steer (join the running turn), or queue (wait for the turn to
  *    finish). The actions replay into the composer's own event path, so its
@@ -45,9 +54,10 @@
  *    copies it, so a report can be attached to a bug without reading DevTools.
  *
  * 4. Settings page ("Enter 换行"): the effective mapping summary, the two
- *    presets, the three gesture selects (plugin preset only), Save/Discard,
- *    export/import of the saved configuration, a runtime self-check, and the
- *    optional side-chat follow switch.
+ *    presets, the three rows (action select, the row's original key, a disable
+ *    switch, the recorded chords as removable chips, and a record button),
+ *    Save/Discard, export/import of the saved document, a runtime self-check,
+ *    and the optional side-chat follow switch.
  *
  * 5. Side chat (dsh-better-sidebar): its composer is a plain textarea with its
  *    own two-mode keymap (Enter sends, or Ctrl/Cmd+Enter sends), so it cannot
@@ -59,14 +69,21 @@
  *    guard. The namespace is found by its schema shape (the row id is a mount
  *    choice), and the switch turns itself off when the observed mode can only
  *    have come from the user editing the side card's page.
- * 6. Storage. The four fields live in the Host's user settings document under
- *    this plugin's Loader entry id (declared by index.js as a volatile Config),
- *    so one profile shares one configuration across the desktop window and
- *    every browser that opens it. localStorage keeps the same four fields as
- *    the offline cache and the fallback: it is written on every change, and a
- *    browser that already had values migrates them into an empty document once
- *    (see the host settings section). A Host that refuses or never answers
- *    keeps the browser value and says so on the page instead of claiming a save.
+ * 6. Storage. The whole document (preset, the three actions, the disabled
+ *    switches and the extra chords) lives in the Host's user settings document
+ *    under this plugin's Loader entry id (declared by index.js as a volatile
+ *    Config), so one profile shares one configuration across the desktop window
+ *    and every browser that opens it. localStorage keeps the same document
+ *    under one key as the offline cache and the fallback: it is written on
+ *    every change. A Host that refuses or never answers keeps the browser value
+ *    and says so on the page instead of claiming a save.
+ *
+ *    There is no version migration: 1.6 reads one document and writes one
+ *    document, and an older export file is refused. The single compatibility
+ *    read is a seed — when the new key is absent, the two pre-1.6 keys are read
+ *    once to paint the user's own configuration before the Host answers, and
+ *    the result is written under the new key. It never writes the Host, never
+ *    marks anything, and never deletes the old keys.
  *
  *    The storage keys, the locale namespace and the slot ids keep their
  *    original `composer-enter-newline` spelling on purpose: they are internal
@@ -101,18 +118,20 @@ window.__ModuleLoader__.load({
     /** The highlight reaches the DOM only through this attribute. */
     const HIGHLIGHT_ATTR = 'aria-activedescendant'
     /** Package version exposed by the diagnostics API (`npm test` keeps it honest). */
-    const VERSION = '1.5.0'
+    const VERSION = '1.6.0'
     /** Mirrors DSH's own `composingUntil = Date.now() + 10`, with a 2ms margin. */
     const COMPOSITION_GRACE_MS = 12
     /** Replayed events, so the capture listener ignores its own dispatches. */
     const replayed = new WeakSet()
 
-    // --- bindings -----------------------------------------------------------
+    // --- configuration ------------------------------------------------------
 
-    /** Storage key for the saved key map. */
-    const STORAGE_KEY = 'composer-enter-newline:bindings:v1'
-    /** Storage key for the selected preset ("plugin" | "dsh"). */
-    const PRESET_KEY = 'composer-enter-newline:preset'
+    /** The one storage key: the whole document, in the shape the page exports. */
+    const CONFIG_KEY = 'composer-enter-newline:config'
+    /** Pre-1.6 key holding only the three actions; read once as a seed. */
+    const LEGACY_BINDINGS_KEY = 'composer-enter-newline:bindings:v1'
+    /** Pre-1.6 key holding only the preset; read once as a seed. */
+    const LEGACY_PRESET_KEY = 'composer-enter-newline:preset'
     /** Actions a gesture can perform in the plugin preset. */
     const ACTIONS = ['newline', 'steer', 'queue']
     /** Gestures the page configures, in display order. */
@@ -121,8 +140,17 @@ window.__ModuleLoader__.load({
       { id: 'ctrlEnter', keyCap: 'Ctrl/Cmd+Enter' },
       { id: 'shiftEnter', keyCap: 'Shift+Enter' },
     ]
+    /** The chord each row's own key carries (the row's original, unrecorded key). */
+    const ORIGINAL_CHORDS = Object.freeze({ enter: 'Enter', ctrlEnter: 'Ctrl+Enter', shiftEnter: 'Shift+Enter' })
     /** Factory default: Enter breaks the line, Ctrl/Cmd+Enter steers, Shift+Enter queues. */
     const DEFAULT_BINDINGS = Object.freeze({ enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' })
+    /** Factory default: every original key stays on. */
+    const DEFAULT_DISABLED = Object.freeze({ enter: false, ctrlEnter: false, shiftEnter: false })
+    /**
+     * chordMap value for an original key the user turned off. A unique object,
+     * so no action string can ever be mistaken for it.
+     */
+    const DISABLED = Object.freeze({ disabled: true })
 
     /**
      * Keep only known gestures and actions, filling the rest from the defaults.
@@ -149,15 +177,384 @@ window.__ModuleLoader__.load({
       return GESTURES.every(gesture => a[gesture.id] === b[gesture.id])
     }
 
-    /**
-     * @returns the saved bindings, or the defaults when storage is unavailable.
-     */
-    function readBindings() {
-      try {
-        return normalizeBindings(JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? 'null'))
-      } catch {
-        return { ...DEFAULT_BINDINGS }
+    /** @returns an empty extras map (three independent arrays). */
+    function emptyExtras() {
+      return { enter: [], ctrlEnter: [], shiftEnter: [] }
+    }
+
+    /** @returns a detached copy of one configuration document. */
+    function copyConfig(source) {
+      return {
+        preset: source.preset,
+        bindings: { ...source.bindings },
+        disabled: { ...source.disabled },
+        extras: {
+          enter: [...source.extras.enter],
+          ctrlEnter: [...source.extras.ctrlEnter],
+          shiftEnter: [...source.extras.shiftEnter],
+        },
       }
+    }
+
+    /** @returns the factory configuration document. */
+    function defaultConfig() {
+      return {
+        preset: 'plugin',
+        bindings: { ...DEFAULT_BINDINGS },
+        disabled: { ...DEFAULT_DISABLED },
+        extras: emptyExtras(),
+      }
+    }
+
+    /** @returns whether two documents agree on every field. */
+    function sameConfig(a, b) {
+      if (a.preset !== b.preset) return false
+      if (!sameBindings(a.bindings, b.bindings)) return false
+      for (const gesture of GESTURES) {
+        if (a.disabled[gesture.id] !== b.disabled[gesture.id]) return false
+        const left = a.extras[gesture.id]
+        const right = b.extras[gesture.id]
+        if (left.length !== right.length) return false
+        for (let index = 0; index < left.length; index += 1) {
+          if (left[index] !== right[index]) return false
+        }
+      }
+      return true
+    }
+
+    /** @returns whether two documents agree on the mapping (the preset aside). */
+    function sameParts(a, b) {
+      return sameConfig({ ...a, preset: b.preset }, b)
+    }
+
+    // --- chords -------------------------------------------------------------
+
+    /** Modifier keys never form a chord on their own. */
+    const MODIFIER_KEYS = new Set([
+      'Control', 'Alt', 'Shift', 'Meta', 'AltGraph', 'CapsLock', 'NumLock', 'ScrollLock',
+      'Super', 'Hyper', 'OS', 'Fn', 'FnLock', 'Symbol', 'SymbolLock',
+    ])
+
+    /** Named keys, normalized to the spelling `event.key` uses. */
+    const KEY_NAMES = new Map([
+      ['enter', 'Enter'], ['numpadenter', 'Enter'], ['return', 'Enter'],
+      ['escape', 'Escape'], ['esc', 'Escape'],
+      ['tab', 'Tab'], ['space', 'Space'], ['spacebar', 'Space'],
+      ['backspace', 'Backspace'], ['delete', 'Delete'], ['del', 'Delete'],
+      ['insert', 'Insert'], ['ins', 'Insert'],
+      ['arrowup', 'ArrowUp'], ['up', 'ArrowUp'],
+      ['arrowdown', 'ArrowDown'], ['down', 'ArrowDown'],
+      ['arrowleft', 'ArrowLeft'], ['left', 'ArrowLeft'],
+      ['arrowright', 'ArrowRight'], ['right', 'ArrowRight'],
+      ['home', 'Home'], ['end', 'End'],
+      ['pageup', 'PageUp'], ['pagedown', 'PageDown'],
+      ['printscreen', 'PrintScreen'], ['prtsc', 'PrintScreen'],
+    ])
+    for (let index = 1; index <= 24; index += 1) KEY_NAMES.set(`f${index}`, `F${index}`)
+
+    /**
+     * The canonical name of the key a keydown carries.
+     * @param event - a keydown.
+     * @returns 'Enter', 'J', 'F7', 'ArrowUp', …, or null when unreadable.
+     */
+    function keyNameOf(event) {
+      const key = typeof event.key === 'string' ? event.key : ''
+      // AltGr reports Ctrl+Alt while `key` carries the CHARACTER the layout
+      // produces ('@', '€'); the physical letter is what the user meant.
+      if (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) {
+        const code = typeof event.code === 'string' ? event.code : ''
+        if (/^Key[A-Z]$/.test(code)) return code.slice(3)
+        if (/^Digit[0-9]$/.test(code)) return code.slice(5)
+      }
+      if (key === ' ') return 'Space'
+      if (key.length === 1) return key.toUpperCase()
+      if (key !== '') return key
+      const code = typeof event.code === 'string' ? event.code : ''
+      if (code === '') return null
+      if (/^Key[A-Z]$/.test(code)) return code.slice(3)
+      if (/^Digit[0-9]$/.test(code)) return code.slice(5)
+      return code
+    }
+
+    /**
+     * The canonical chord a keydown carries.
+     * @param event - a keydown.
+     * @returns 'Ctrl+Shift+J', 'Alt+Enter', 'F7', …, or null for a bare modifier.
+     */
+    function chordOf(event) {
+      const key = keyNameOf(event)
+      if (key === null || MODIFIER_KEYS.has(key)) return null
+      const parts = []
+      if (event.ctrlKey || event.metaKey) parts.push('Ctrl')
+      if (event.altKey) parts.push('Alt')
+      if (event.shiftKey) parts.push('Shift')
+      parts.push(key)
+      return parts.join('+')
+    }
+
+    /**
+     * Canonicalize a chord written by hand (storage, YAML, an export file).
+     * Modifier order and spelling are normalized; `Cmd`/`Meta` and `Mod` mean
+     * the primary modifier, exactly like `event.metaKey` does at runtime.
+     * @param text - e.g. 'shift+ctrl+j', 'Alt+enter', 'f7'.
+     * @returns the canonical chord, or null when it names no single key.
+     */
+    function canonicalChord(text) {
+      if (typeof text !== 'string') return null
+      const parts = text.split('+').map(part => part.trim()).filter(part => part !== '')
+      if (parts.length === 0) return null
+      let ctrl = false
+      let alt = false
+      let shift = false
+      let key = null
+      for (const part of parts) {
+        const lower = part.toLowerCase()
+        if (lower === 'ctrl' || lower === 'control' || lower === 'cmd' || lower === 'command'
+          || lower === 'meta' || lower === 'mod') {
+          ctrl = true
+        } else if (lower === 'alt' || lower === 'option' || lower === 'opt') {
+          alt = true
+        } else if (lower === 'shift') {
+          shift = true
+        } else if (key === null) {
+          key = KEY_NAMES.get(lower) ?? (part.length === 1 ? part.toUpperCase() : part)
+        } else {
+          return null
+        }
+      }
+      if (key === null || key === '' || MODIFIER_KEYS.has(key)) return null
+      const ordered = []
+      if (ctrl) ordered.push('Ctrl')
+      if (alt) ordered.push('Alt')
+      if (shift) ordered.push('Shift')
+      ordered.push(key)
+      return ordered.join('+')
+    }
+
+    /**
+     * Split a canonical chord.
+     * @param chord - a canonical chord.
+     * @returns `{ ctrl, alt, shift, key }`, or null when it is not canonical.
+     */
+    function parseChord(chord) {
+      if (typeof chord !== 'string' || chord === '') return null
+      const parts = chord.split('+')
+      const key = parts.pop()
+      const parsed = { ctrl: false, alt: false, shift: false, key }
+      for (const part of parts) {
+        if (part === 'Ctrl') parsed.ctrl = true
+        else if (part === 'Alt') parsed.alt = true
+        else if (part === 'Shift') parsed.shift = true
+        else return null
+      }
+      return key === '' ? null : parsed
+    }
+
+    /** Chords the browser or the OS takes before the page ever sees them. */
+    const RESERVED_CTRL = new Set([
+      'A', 'C', 'D', 'F', 'G', 'H', 'J', 'L', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+      'Tab', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    ])
+    const RESERVED_CTRL_SHIFT = new Set(['I', 'J', 'C', 'T', 'N', 'W', 'P', 'Tab', 'Delete'])
+    const RESERVED_ALT = new Set(['F4', 'Tab', 'Space', 'PrintScreen'])
+    const RESERVED_PLAIN = new Set(['F1', 'F3', 'F5', 'F6', 'F10', 'F11', 'F12'])
+    /** Function keys that carry no browser behaviour on their own. */
+    const LONE_ALLOWED = new Set(['F2', 'F4', 'F7', 'F8', 'F9'])
+
+    /**
+     * Why a chord may not be recorded, if it may not.
+     * @param chord - a canonical chord.
+     * @returns a translation key, in priority order, or null when it is legal.
+     */
+    function chordProblem(chord) {
+      const parsed = parseChord(chord)
+      if (parsed === null) return 'error.printable'
+      const { ctrl, alt, shift, key } = parsed
+      // Esc is the recorder's cancel key and also cancels a deferred send.
+      if (key === 'Escape') return 'error.escape'
+      if (!ctrl && !alt) {
+        if (key === 'Enter') return null
+        if (RESERVED_PLAIN.has(key)) return 'error.reserved'
+        if (LONE_ALLOWED.has(key)) return null
+        // A bare printable key, Tab, Backspace, an arrow… would eat real typing.
+        return 'error.printable'
+      }
+      if (key === 'Enter') return null
+      if (ctrl && !alt) {
+        if (shift ? RESERVED_CTRL_SHIFT.has(key) : RESERVED_CTRL.has(key)) return 'error.reserved'
+      }
+      if (alt && !ctrl && RESERVED_ALT.has(key)) return 'error.reserved'
+      return null
+    }
+
+    /**
+     * @param chord - a legal chord.
+     * @returns a warning key for a chord that works but is risky, or null.
+     */
+    function chordWarning(chord) {
+      const parsed = parseChord(chord)
+      if (parsed === null) return null
+      // Windows treats Ctrl+Alt as AltGr: some layouts turn it into a character.
+      if (parsed.ctrl && parsed.alt) return 'warn.altgr'
+      return null
+    }
+
+    /** Whether this is a Mac, where the primary modifier is Cmd. */
+    const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(String(navigator.userAgent ?? ''))
+
+    /**
+     * Human form of a chord, for chips and errors.
+     * @param chord - a canonical chord.
+     * @returns the chord as the user's own keyboard spells it.
+     */
+    function formatChord(chord) {
+      if (typeof chord !== 'string') return ''
+      return IS_MAC ? chord.replace(/^Ctrl\+/, 'Cmd+') : chord
+    }
+
+    /**
+     * Who owns a chord in one configuration.
+     * @param config - a configuration document.
+     * @param chord - a canonical chord.
+     * @returns `{ kind: 'original'|'extra'|'disabled', gesture, index? }`, or null.
+     */
+    function ownerIn(config, chord) {
+      for (const gesture of GESTURES) {
+        if (ORIGINAL_CHORDS[gesture.id] === chord) {
+          return {
+            kind: config.disabled[gesture.id] ? 'disabled' : 'original',
+            gesture: gesture.id,
+          }
+        }
+      }
+      for (const gesture of GESTURES) {
+        const index = config.extras[gesture.id].indexOf(chord)
+        if (index !== -1) return { kind: 'extra', gesture: gesture.id, index }
+      }
+      return null
+    }
+
+    // --- the live configuration --------------------------------------------
+
+    /** Selected preset ("plugin" applies the mapping, "dsh" is native everywhere). */
+    let preset = 'plugin'
+    /** Live action map: which action each original key performs. */
+    let bindings = { ...DEFAULT_BINDINGS }
+    /** Whether an original key does nothing at all inside the composer. */
+    let disabled = { ...DEFAULT_DISABLED }
+    /** Recorded chords that perform their row's action, in recording order. */
+    let extras = emptyExtras()
+    /** Canonical chord → action, or DISABLED. Rebuilt whenever the config changes. */
+    let chordMap = new Map()
+
+    /** @returns the live configuration as one document (detached). */
+    function liveConfig() {
+      return {
+        preset,
+        bindings: { ...bindings },
+        disabled: { ...disabled },
+        extras: {
+          enter: [...extras.enter],
+          ctrlEnter: [...extras.ctrlEnter],
+          shiftEnter: [...extras.shiftEnter],
+        },
+      }
+    }
+
+    /** Rebuild the chord lookup the keydown listener reads. */
+    function rebuildChordMap() {
+      chordMap = new Map()
+      // The default preset means "native everywhere", including disabled keys.
+      if (preset !== 'plugin') return
+      for (const gesture of GESTURES) {
+        chordMap.set(ORIGINAL_CHORDS[gesture.id], disabled[gesture.id] ? DISABLED : bindings[gesture.id])
+      }
+      for (const gesture of GESTURES) {
+        for (const chord of extras[gesture.id]) chordMap.set(chord, bindings[gesture.id])
+      }
+    }
+
+    /**
+     * Validate one whole configuration for saving.
+     *
+     * A usable document keeps at least one key that breaks the line and one
+     * that sends; every recorded chord must be legal and used exactly once.
+     * @param config - the document to check.
+     * @returns the refusal's translation key, or null when it is usable.
+     */
+    function validateConfig(config) {
+      const taken = new Set(Object.values(ORIGINAL_CHORDS))
+      for (const gesture of GESTURES) {
+        if (!ACTIONS.includes(config.bindings[gesture.id])) return 'error.action'
+        for (const chord of config.extras[gesture.id]) {
+          const problem = chordProblem(chord)
+          if (problem !== null) return problem
+          if (taken.has(chord)) return 'error.duplicate'
+          taken.add(chord)
+        }
+      }
+      // A disabled original key contributes nothing; a recorded chord always
+      // contributes its row's action, even on a disabled row.
+      const effective = []
+      for (const gesture of GESTURES) {
+        if (!config.disabled[gesture.id]) effective.push(config.bindings[gesture.id])
+        if (config.extras[gesture.id].length > 0) effective.push(config.bindings[gesture.id])
+      }
+      if (!effective.includes('newline')) return 'error.noNewline'
+      if (!effective.some(action => action === 'steer' || action === 'queue')) return 'error.allNewline'
+      return null
+    }
+
+    /**
+     * Make one configuration live, persist it and tell the Host.
+     * @param next - the document to apply (normalized here).
+     * @returns the applied document.
+     */
+    function applyConfig(next) {
+      const normalized = normalizeConfig(next)
+      preset = normalized.preset
+      bindings = normalized.bindings
+      disabled = normalized.disabled
+      extras = normalized.extras
+      rebuildChordMap()
+      const stored = persist(CONFIG_KEY, JSON.stringify(liveConfig()))
+      console.info(LOG, stored ? 'configuration saved' : 'configuration saved (not persisted)', liveConfig())
+      // The side card's mode is a projection of the Enter row: re-project on change.
+      reconcileSideChat()
+      scheduleHostWrite()
+      return liveConfig()
+    }
+
+    /**
+     * Normalize one configuration document.
+     *
+     * Lenient on purpose: it completes defaults and drops recorded chords that
+     * are unreadable, reserved, or already taken, so a hand-edited document
+     * cannot break the keydown path. The import path is strict instead (see
+     * parseImportDocument) because a pasted file is a promise, not a cache.
+     * @param raw - a parsed document.
+     * @returns a complete document.
+     */
+    function normalizeConfig(raw) {
+      const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+      const next = defaultConfig()
+      next.preset = source.preset === 'dsh' ? 'dsh' : 'plugin'
+      next.bindings = normalizeBindings(source.bindings)
+      const disabledRaw = source.disabled !== null && typeof source.disabled === 'object' ? source.disabled : {}
+      for (const gesture of GESTURES) next.disabled[gesture.id] = disabledRaw[gesture.id] === true
+      const extrasRaw = source.extras !== null && typeof source.extras === 'object' ? source.extras : {}
+      const taken = new Set(Object.values(ORIGINAL_CHORDS))
+      for (const gesture of GESTURES) {
+        const list = extrasRaw[gesture.id]
+        if (!Array.isArray(list)) continue
+        for (const entry of list) {
+          const chord = typeof entry === 'string' ? canonicalChord(entry) : null
+          if (chord === null || taken.has(chord) || chordProblem(chord) !== null) continue
+          taken.add(chord)
+          next.extras[gesture.id].push(chord)
+        }
+      }
+      return next
     }
 
     /** Whether a write failed at least once (surfaced by the page and the API). */
@@ -191,52 +588,70 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Persist a binding map and make it live for the next keystroke.
-     * @param next - the map to save.
-     * @returns the saved map.
+     * @param key - a storage key.
+     * @returns its stored value, or null when it is absent or unreadable.
      */
-    function writeBindings(next) {
-      bindings = normalizeBindings(next)
-      const stored = persist(STORAGE_KEY, JSON.stringify(bindings))
-      console.info(LOG, stored ? 'bindings saved' : 'bindings saved (not persisted)', { ...bindings })
-      // The side card's mode is a projection of this map: re-project on change.
-      reconcileSideChat()
-      scheduleHostWrite()
-      return bindings
-    }
-
-    /** Live binding map the keydown listener reads. */
-    let bindings = readBindings()
-
-    /**
-     * @returns the selected preset, defaulting to the plugin preset.
-     */
-    function readPreset() {
+    function readStored(key) {
       try {
-        return window.localStorage.getItem(PRESET_KEY) === 'dsh' ? 'dsh' : 'plugin'
+        return window.localStorage.getItem(key)
       } catch {
-        return 'plugin'
+        return null
       }
     }
 
     /**
-     * Switch presets; the change applies and persists immediately.
-     * @param next - "plugin" or "dsh".
-     * @returns the applied preset.
+     * Derive the document from the two pre-1.6 keys.
+     *
+     * This is the one compatibility read 1.6 keeps, and it only seeds an absent
+     * document: it exists so that an upgrade paints the user's own
+     * configuration before the Host answers, instead of the factory defaults.
+     * It never writes the Host, never marks anything and never deletes the old
+     * keys; the next save writes the new key and the old ones stop changing.
+     * @returns the seeded document, or null when neither old key holds a value.
      */
-    function writePreset(next) {
-      preset = next === 'dsh' ? 'dsh' : 'plugin'
-      persist(PRESET_KEY, preset)
-      console.info(LOG, 'preset', preset)
-      // The default preset means "native everywhere", which the side card also
-      // conceals as its own `enter` default.
-      reconcileSideChat()
-      scheduleHostWrite()
-      return preset
+    function seedFromLegacy() {
+      const storedBindings = readStored(LEGACY_BINDINGS_KEY)
+      const storedPreset = readStored(LEGACY_PRESET_KEY)
+      if (storedBindings === null && storedPreset === null) return null
+      let parsed = null
+      try {
+        parsed = JSON.parse(storedBindings ?? 'null')
+      } catch {
+        parsed = null
+      }
+      return normalizeConfig({
+        preset: storedPreset === 'dsh' ? 'dsh' : 'plugin',
+        bindings: parsed,
+      })
     }
 
-    /** Live preset the keydown listener reads ("dsh" = leave everything native). */
-    let preset = readPreset()
+    /**
+     * @returns the saved document, seeding the new key from the old ones once.
+     */
+    function readConfig() {
+      const stored = readStored(CONFIG_KEY)
+      if (stored !== null) {
+        try {
+          return normalizeConfig(JSON.parse(stored))
+        } catch { /* a corrupt cache falls through to the seed */ }
+      }
+      const seeded = seedFromLegacy()
+      if (seeded === null) return defaultConfig()
+      persist(CONFIG_KEY, JSON.stringify(seeded))
+      return seeded
+    }
+
+    /** Load the document into the live state the keydown listener reads. */
+    function loadConfig() {
+      const loaded = readConfig()
+      preset = loaded.preset
+      bindings = loaded.bindings
+      disabled = loaded.disabled
+      extras = loaded.extras
+      rebuildChordMap()
+    }
+
+    loadConfig()
 
     // --- side chat (dsh-better-sidebar) -------------------------------------
 
@@ -524,23 +939,25 @@ window.__ModuleLoader__.load({
     // --- host settings (the shared configuration) ---------------------------
 
     /*
-     * The four fields also live in the Host's user settings document, under
+     * The same document also lives in the Host's user settings document, under
      * this plugin's Loader entry id, so one profile carries one configuration
-     * into the desktop window and every browser that opens it. localStorage
-     * stays as the offline cache and the fallback: it is written on every
-     * change, so rolling back to an older build, or a Host that never answers,
-     * still finds the last mapping.
+     * into the desktop window and every browser that opens it. It is flat
+     * there — the four fields this plugin has always declared plus the two new
+     * ones — because renaming a Host field is what would break old documents;
+     * the browser cache and the export file nest the three actions under
+     * `bindings`.
      *
-     * Order of truth: the Host document wins whenever it is served. A local
-     * write applies at once and is written to the Host right after; the Host's
-     * echo confirms it. A refused or unreachable Host keeps the local value and
-     * says so on the page — never a false "Saved".
+     * localStorage stays as the offline cache and the fallback: it is written
+     * on every change, so a Host that never answers still finds the last
+     * configuration after a reload. Order of truth: the Host document wins
+     * whenever it is served. A local write applies at once and is written to
+     * the Host right after; the Host's echo confirms it. A refused or
+     * unreachable Host keeps the local value and says so on the page — never a
+     * false "Saved".
      */
 
     /** Settings namespace: the Loader entry id, not the package name. */
     const HOST_NS = 'composer-enter-newline'
-    /** One-time migration marker: this browser handed its values to the Host. */
-    const HOST_MIGRATED_KEY = 'composer-enter-newline:host-migrated:v1'
 
     /** Host form for this plugin's row, once the settings service serves it. */
     let hostForm = null
@@ -556,37 +973,11 @@ window.__ModuleLoader__.load({
     let hostOffline = false
     /** A coalescing Host write is already queued for this task. */
     let hostWriteQueued = false
-    /** A change was saved before the Host answered; it must reach the document. */
-    let hostLocalDirty = false
-    /** This instance already tried the one-time migration. */
-    let hostMigrationTried = false
-
-    /** The browser's own values at boot, before any Host snapshot overwrote them. */
-    const bootBindings = { ...bindings }
-    const bootPreset = preset
-    const bootHadLocal = hasStored(STORAGE_KEY) || hasStored(PRESET_KEY)
-
     /**
-     * @param key - a storage key.
-     * @returns whether it holds a value (a default cannot be told from "never saved").
+     * A change was saved while the Host could not take it (still loading, or
+     * never served) and must reach the document once it can.
      */
-    function hasStored(key) {
-      try {
-        return window.localStorage.getItem(key) !== null
-      } catch {
-        return false
-      }
-    }
-
-    /** @returns whether this browser already handed its values to the Host. */
-    function hostMigrated() {
-      return hasStored(HOST_MIGRATED_KEY)
-    }
-
-    /** Record that nothing is left to migrate on this browser. */
-    function markHostMigrated() {
-      persist(HOST_MIGRATED_KEY, '1')
-    }
+    let hostLocalDirty = false
 
     /**
      * Where the live configuration comes from, for the page and diagnostics.
@@ -610,57 +1001,42 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Read one Host document into this plugin's own shape. The Host keeps the
+     * three actions flat (that is the schema from 1.5), so they are collected
+     * under `bindings` here.
+     * @param value - the resolved section, or undefined before it resolves.
+     * @returns a complete document, or null when the value is not an object.
+     */
+    function hostConfigOf(value) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+      return normalizeConfig({
+        preset: value.preset,
+        bindings: { enter: value.enter, ctrlEnter: value.ctrlEnter, shiftEnter: value.shiftEnter },
+        disabled: value.disabled,
+        extras: value.extras,
+      })
+    }
+
+    /**
      * Take one Host snapshot as the live configuration and mirror it into the
      * browser cache, so the next boot paints before the Host answers.
      * @param snapshot - a ready snapshot.
      */
     function adoptHost(snapshot) {
-      const next = normalizeBindings(snapshot.value)
-      const nextPreset = snapshot.value.preset === 'dsh' ? 'dsh' : 'plugin'
-      const changed = nextPreset !== preset || !sameBindings(next, bindings)
-      bindings = next
-      preset = nextPreset
-      persist(STORAGE_KEY, JSON.stringify(bindings))
-      persist(PRESET_KEY, preset)
+      const next = hostConfigOf(snapshot.value)
+      if (next === null) return
+      const changed = !sameConfig(next, liveConfig())
+      preset = next.preset
+      bindings = next.bindings
+      disabled = next.disabled
+      extras = next.extras
+      rebuildChordMap()
+      persist(CONFIG_KEY, JSON.stringify(liveConfig()))
       if (changed) {
-        console.info(LOG, 'Host settings adopted', { preset, bindings: { ...bindings } })
+        console.info(LOG, 'Host settings adopted', liveConfig())
         reconcileSideChat()
       }
       notifyPage()
-    }
-
-    /**
-     * Hand this browser's own values to an empty Host document, once.
-     *
-     * The Host answers with schema defaults until something is stored, so
-     * without this an existing 1.4 configuration would be replaced by
-     * "newline/steer/queue" the first time the document is read. A document
-     * that already carries user fields is never touched: someone configured it
-     * there, and the Host wins.
-     * @param snapshot - a ready snapshot.
-     * @returns whether a migration write was started.
-     */
-    function migrateHost(snapshot) {
-      if (hostMigrationTried || hostMigrated()) return false
-      const user = snapshot.user
-      const overridden = user !== null && typeof user === 'object' && !Array.isArray(user)
-        && Object.keys(user).length > 0
-      if (overridden || !bootHadLocal) {
-        markHostMigrated()
-        return false
-      }
-      hostMigrationTried = true
-      console.info(LOG, 'migrating the browser configuration into the Host settings document', {
-        preset: bootPreset,
-        bindings: { ...bootBindings },
-      })
-      void writeHost({ bindings: bootBindings, preset: bootPreset }).then(accepted => {
-        // Only a Host that actually took the values is done with them: a
-        // refused or offline write retries on the next start instead of
-        // dropping the user's mapping.
-        if (accepted) markHostMigrated()
-      })
-      return true
     }
 
     /**
@@ -697,12 +1073,6 @@ window.__ModuleLoader__.load({
         notifyPage()
         return
       }
-      // A document with no user fields resolves to the schema defaults, so the
-      // migration has to run before that resolution is adopted.
-      if (migrateHost(snapshot)) {
-        notifyPage()
-        return
-      }
       // A save made before the Host answered outranks the document it has not
       // reached yet: writing it beats adopting the older value over it.
       if (hostLocalDirty) {
@@ -719,17 +1089,27 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Write the four fields to the Host.
-     * @param settings - the values to write; defaults to the live ones.
+     * Write the whole document to the Host, one field per path op.
+     * @param target - the document to write; defaults to the live one.
      * @returns whether the Host accepted the write.
      */
-    async function writeHost({ bindings: map = bindings, preset: wanted = preset } = {}) {
+    async function writeHost(target = liveConfig()) {
       if (hostForm === null || hostStatus !== 'ready') return false
       hostPending += 1
       try {
         const accepted = await hostForm.mutate([
-          { op: 'set', path: ['preset'], value: wanted },
-          ...GESTURES.map(gesture => ({ op: 'set', path: [gesture.id], value: map[gesture.id] })),
+          { op: 'set', path: ['preset'], value: target.preset },
+          ...GESTURES.map(gesture => ({ op: 'set', path: [gesture.id], value: target.bindings[gesture.id] })),
+          { op: 'set', path: ['disabled'], value: { ...target.disabled } },
+          {
+            op: 'set',
+            path: ['extras'],
+            value: {
+              enter: [...target.extras.enter],
+              ctrlEnter: [...target.extras.ctrlEnter],
+              shiftEnter: [...target.extras.shiftEnter],
+            },
+          },
         ])
         hostRejected = accepted === false
         hostOffline = false
@@ -747,8 +1127,8 @@ window.__ModuleLoader__.load({
 
     /**
      * Queue one Host write for this task, so a burst of changes (import, which
-     * saves the map and the preset) reaches the document as one mutation. A
-     * change made before the first snapshot arrives is remembered instead of
+     * saves the map, the switches and the preset) reaches the document as one
+     * mutation. A change made before the Host is ready is remembered instead of
      * dropped: the document never saw it, so adoption must not undo it.
      */
     function scheduleHostWrite() {
@@ -780,10 +1160,10 @@ window.__ModuleLoader__.load({
       if (form === null || form === undefined || typeof form.subscribe !== 'function') return () => {}
       hostForm = form
       // A fresh subscription starts from the document as it is now: an earlier
-      // refusal or a pre-answer save says nothing about this one.
+      // refusal says nothing about this one. A save that never reached the Host
+      // is kept, because the document still has not seen it.
       hostRejected = false
       hostOffline = false
-      hostLocalDirty = false
       const off = form.subscribe(syncHost)
       syncHost()
       return () => {
@@ -793,7 +1173,6 @@ window.__ModuleLoader__.load({
         hostRevision = null
         hostPending = 0
         hostWriteQueued = false
-        hostMigrationTried = false
         notifyPage()
       }
     }
@@ -876,18 +1255,11 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Classify the Enter a keydown carries.
-     * @param event - the keydown event.
-     * @returns 'enter' | 'ctrlEnter' | 'shiftEnter', or null for a gesture the
-     *   composer keeps for itself (Alt, AltGraph, both primaries, chord+Shift).
+     * @param chord - a canonical chord.
+     * @returns whether the chord is one of the three rows' own keys.
      */
-    function gestureOf(event) {
-      if (event.altKey) return null
-      if (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) return null
-      if (event.ctrlKey && event.metaKey) return null
-      const chord = event.ctrlKey || event.metaKey
-      if (chord && event.shiftKey) return null
-      return chord ? 'ctrlEnter' : event.shiftKey ? 'shiftEnter' : 'enter'
+    function isOriginalChord(chord) {
+      return GESTURES.some(gesture => ORIGINAL_CHORDS[gesture.id] === chord)
     }
 
     /**
@@ -907,7 +1279,7 @@ window.__ModuleLoader__.load({
     let sawComposer = false
     /** Whether the "anchor missing" warning was already emitted. */
     let anchorWarningShown = false
-    /** The last Enter this plugin saw: its gesture and the exit that was taken. */
+    /** The last chord this plugin saw: the chord, its row and the exit taken. */
     let lastKey = null
     /** How many Enters were swallowed because the popup had no highlight. */
     let menuBlocks = 0
@@ -915,11 +1287,17 @@ window.__ModuleLoader__.load({
     /**
      * Record one keydown decision for the diagnostics API.
      * @param decision - the exit the handler took.
-     * @param gesture - the gesture, or null for a reserved chord.
+     * @param chord - the canonical chord, or null when there is none.
      * @returns the stored record.
      */
-    function decided(decision, gesture) {
-      lastKey = { at: Date.now(), gesture: gesture ?? null, decision }
+    function decided(decision, chord) {
+      const owner = chord === null ? null : ownerIn(liveConfig(), chord)
+      lastKey = {
+        at: Date.now(),
+        chord: chord ?? null,
+        gesture: owner === null ? null : owner.gesture,
+        decision,
+      }
       return lastKey
     }
 
@@ -1061,6 +1439,9 @@ window.__ModuleLoader__.load({
      */
     function onKeyDown(event) {
       if (replayed.has(event)) return
+      // The recorder owns the keyboard while a chord is being captured: nothing
+      // may reach the page, and the plugin's own decisions wait until it ends.
+      if (recording !== null) return
       // Escape abandons a send still waiting out the composition window. The
       // user is dismissing a popup or cancelling, not sending: replaying the
       // deferred Enter after that would post a draft they meant to keep.
@@ -1072,57 +1453,69 @@ window.__ModuleLoader__.load({
         }
         return
       }
-      if (event.key !== 'Enter') return
+      const chord = chordOf(event)
+      if (chord === null) return
+      // The default preset keeps the map empty, so only the three rows' own
+      // keys are even looked at: ordinary typing never reaches a decision.
+      const action = chordMap.get(chord)
+      if (action === undefined && !isOriginalChord(chord)) return
       const target = event.target
-      const gesture = gestureOf(event)
       const composer = composerRoot(target)
       if (composer === null) {
         warnMissingAnchor(target)
-        // Without the anchor the gesture cannot be mapped. Failing safe means
-        // swallowing a send, never letting the host send half a draft.
-        if (gesture === null || preset !== 'plugin') return
+        // Without the anchor the chord cannot be replayed. Failing safe means
+        // swallowing whatever could reach DSH's own send path (plain Enter and
+        // Ctrl+Enter send natively) plus a key the user turned off; everything
+        // else — Shift+Enter, a recorded chord — cannot send on its own and
+        // keeps its native behavior.
+        if (action === undefined) return
         if (composing || event.isComposing || event.keyCode === 229) return
-        // A line break never sends, so Shift+Enter keeps its native path.
-        if (gesture === 'shiftEnter') return
         if (!isComposerShaped(target)) return
         const missingCard = target.closest(CARD_SELECTOR)
         if (menuState(missingCard, missingCard) === 'pick') return
+        const dangerous = action === DISABLED || chord === 'Enter' || chord === 'Ctrl+Enter'
+        if (!dangerous) return
         event.preventDefault()
         event.stopImmediatePropagation()
-        decided('anchor-missing-blocked', gesture)
+        decided('anchor-missing-blocked', chord)
         return
       }
       sawComposer = true
-      // The default preset leaves every gesture to DSH itself.
-      if (preset === 'dsh') { decided('preset-dsh', gesture); return }
-      // A real composition owns this Enter (candidate pick): let the IME have it.
-      if (composing || event.isComposing || event.keyCode === 229) { decided('composing', gesture); return }
+      // The default preset leaves every chord to DSH itself.
+      if (preset === 'dsh') { decided('preset-dsh', chord); return }
+      // A real composition owns this key (candidate pick): let the IME have it.
+      if (composing || event.isComposing || event.keyCode === 229) { decided('composing', chord); return }
       // A read-only composer refuses input: leave it alone.
-      if (!composer.isContentEditable) { decided('readonly', gesture); return }
-      // Both primary modifiers, or a primary modifier plus Shift, keep their
-      // zero behavior in the composer.
-      if (gesture === null) { decided('reserved', gesture); return }
+      if (!composer.isContentEditable) { decided('readonly', chord); return }
       const card = composer.closest(CARD_SELECTOR)
       const menu = menuState(card ?? document, card)
-      // A highlight means the popup owns Enter and picks the candidate.
-      if (menu === 'pick') { decided('menu-pick', gesture); return }
+      // A highlight means the completion popup owns this key and picks a candidate.
+      if (menu === 'pick') { decided('menu-pick', chord); return }
+      if (action === DISABLED) {
+        // A disabled original key does nothing at all: no send, no line break,
+        // no fallback to DSH. The popup exception above still lets the menu use
+        // it, because a highlighted candidate is the menu's key, not ours.
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        decided('disabled', chord)
+        return
+      }
       if (menu === 'block') {
         // The popup is open without a highlight: DSH's arbitration answers
         // "pass" and the key would fall through to a submit. Nobody asked for a
         // send here, so swallow it; Shift+Enter still breaks the line.
-        if (gesture === 'shiftEnter') { decided('native-newline', gesture); return }
+        if (chord === 'Shift+Enter') { decided('native-newline', chord); return }
         event.preventDefault()
         event.stopImmediatePropagation()
         menuBlocks += 1
         if (menuBlocks === 1) {
           console.info(LOG, 'enter blocked: the completion menu is open without a highlight')
         }
-        decided('menu-blocked', gesture)
+        decided('menu-blocked', chord)
         return
       }
-      const action = bindings[gesture]
       // Shift+Enter mapped to a line break is already the composer's behavior.
-      if (gesture === 'shiftEnter' && action === 'newline') { decided('native-newline', gesture); return }
+      if (chord === 'Shift+Enter' && action === 'newline') { decided('native-newline', chord); return }
       event.preventDefault()
       event.stopImmediatePropagation()
       // A send replayed inside DSH's post-composition window would be swallowed
@@ -1130,11 +1523,88 @@ window.__ModuleLoader__.load({
       // the composer's keymap handles Shift+Enter before its IME check.
       if (action !== 'newline' && Date.now() < composingUntil) {
         deferSend(composer, action, event.repeat, composingUntil)
-        decided('ime-deferred', gesture)
+        decided('ime-deferred', chord)
         return
       }
-      decided(action, gesture)
+      decided(action, chord)
       runAction(action, event, composer)
+    }
+
+    // --- chord recorder -----------------------------------------------------
+
+    /*
+     * Recording is a modal, transient state: the Settings page arms one row,
+     * the next keydown anywhere on the page becomes that row's next recorded
+     * chord, and Esc leaves without recording. The window listener is installed
+     * only while armed, and the plugin's own keydown handler stands down while
+     * it is (`recording !== null`), so a captured chord can neither run an
+     * action nor insert a character.
+     */
+
+    /** The row being recorded, or null. Read by the keydown handler. */
+    let recording = null
+
+    /**
+     * Capture the next keydown as a chord to record.
+     * @param gesture - the row being recorded.
+     * @param handlers - `{ conflict, accept, reject, stop }`; `conflict(chord)`
+     *   returns a refusal for a chord already in use, or null.
+     */
+    function startRecording(gesture, handlers) {
+      cancelRecording()
+      recording = { gesture, ...handlers }
+      window.addEventListener('keydown', onRecordKeyDown, true)
+    }
+
+    /**
+     * Leave the recording state and remove the capture listener.
+     * @returns the session that was active, or null.
+     */
+    function leaveRecording() {
+      const session = recording
+      recording = null
+      if (session !== null) window.removeEventListener('keydown', onRecordKeyDown, true)
+      return session
+    }
+
+    /** Leave the recording state without reporting anything (Esc or teardown). */
+    function cancelRecording() {
+      const session = leaveRecording()
+      if (session !== null) session.stop()
+    }
+
+    /**
+     * @param event - the keydown that ends (or continues) a recording.
+     */
+    function onRecordKeyDown(event) {
+      const session = recording
+      if (session === null) return
+      // A keydown that belongs to an IME (confirming a candidate) is typing, not
+      // a chord: ignore it and keep waiting.
+      if (event.isComposing || event.keyCode === 229) return
+      const chord = chordOf(event)
+      // A bare modifier is a prefix, not a chord: keep waiting for the real key.
+      if (chord === null) return
+      // Nothing may reach the page while the recorder is armed.
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      if (chord === 'Escape' || event.key === 'Escape') {
+        leaveRecording()
+        session.stop()
+        return
+      }
+      leaveRecording()
+      const problem = chordProblem(chord)
+      if (problem !== null) {
+        session.reject({ key: problem, params: { chord: formatChord(chord) } })
+        return
+      }
+      const conflict = session.conflict(chord)
+      if (conflict !== null) {
+        session.reject(conflict)
+        return
+      }
+      session.accept(chord, chordWarning(chord))
     }
 
     // --- diagnostics --------------------------------------------------------
@@ -1150,7 +1620,15 @@ window.__ModuleLoader__.load({
         plugin: PLUGIN_NAME,
         version: VERSION,
         preset,
+        // `bindings` keeps the model's shape (three actions) — it is not a
+        // compatibility shim; the new fields sit next to it.
         bindings: { ...bindings },
+        disabled: { ...disabled },
+        extras: {
+          enter: [...extras.enter],
+          ctrlEnter: [...extras.ctrlEnter],
+          shiftEnter: [...extras.shiftEnter],
+        },
         busyEnter: readBusyEnter() ?? 'unknown',
         anchor: anchorWarningShown ? 'missing' : composers > 0 || sawComposer ? 'found' : 'unknown',
         composers,
@@ -1170,10 +1648,18 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * @returns a copy of the live binding map.
+     * @returns a copy of the live configuration (the three parts, detached).
      */
     function getBindings() {
-      return { ...bindings }
+      return {
+        bindings: { ...bindings },
+        disabled: { ...disabled },
+        extras: {
+          enter: [...extras.enter],
+          ctrlEnter: [...extras.ctrlEnter],
+          shiftEnter: [...extras.shiftEnter],
+        },
+      }
     }
 
     /**
@@ -1204,9 +1690,10 @@ window.__ModuleLoader__.load({
         'preset.dsh.desc': '热关闭插件, 恢复当前DSH设置',
         'preset.plugin': '插件配置',
         'preset.plugin.desc': '用户自定义配置, 可在下方逐键调整',
-        'status.plugin': '当前生效: Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = {shift}',
+        'status.plugin': '当前生效: {map}',
         'status.dsh': '当前生效: Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = 换行',
-        'status.draft': '未保存: Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = {shift} (保存后生效)',
+        'status.draft': '未保存: {map} (保存后生效)',
+        'status.none': '(没有可用按键)',
         'anchor.found': '输入框锚点: 已检测到',
         'anchor.missing': '输入框锚点: 未检测到 (DSH 可能改版, 详见控制台)',
         'anchor.unknown': '输入框锚点: 尚未检测到 (打开一个会话后回到此页可复查)',
@@ -1235,14 +1722,29 @@ window.__ModuleLoader__.load({
         'io.copyFailed': '复制失败, 请手动全选复制',
         'io.imported': '已导入',
         'io.badJson': 'JSON 解析失败, 请检查粘贴内容',
-        'io.badFormat': '无法识别的格式: 只支持 format 1',
-        'io.badPlugin': '这不是本插件的配置 (plugin 字段不匹配)',
+        'io.badShape': '这不是本插件导出的配置: 需要 preset / bindings / disabled / extras 四个字段, 且类型正确',
+        'io.badChord': '配置里的某个组合键不合法, 已拒绝导入',
         'button.save': '保存',
         'button.restoreDefault': '恢复插件预设',
         'button.discard': '放弃',
         'status.saved': '已保存',
         'error.noNewline': '至少要有一个按键用于换行, 否则草稿无法换行',
-        'error.allNewline': '三个按键都设为换行, 将无法用键盘发送草稿',
+        'error.allNewline': '所有可用按键都设为换行, 将无法用键盘发送草稿',
+        'error.action': '有按键的动作无效, 请重新选择',
+        'error.reserved': '{chord} 会先被浏览器或系统处理, 插件拦不住, 请换一个组合',
+        'error.printable': '{chord} 没有修饰键, 会吃掉正常输入, 请加上 Ctrl 或 Alt',
+        'error.escape': 'Esc 用于取消录制和取消待发送, 不能绑定',
+        'error.conflict': '{row} 已经用了这个组合键',
+        'error.duplicate': '这个组合键在配置里出现了不止一次',
+        'warn.altgr': 'Windows 上 Ctrl+Alt 等于 AltGr, 这个组合在部分键盘布局会打出字符',
+        'chord.disable': '停用',
+        'chord.disableAria': '在输入框内停用 {key}',
+        'chord.record': '录制',
+        'chord.recording': '请按键… (Esc 取消)',
+        'chord.remove': '移除 {chord}',
+        'row.enter': 'Enter',
+        'row.ctrlEnter': 'Ctrl/Cmd+Enter',
+        'row.shiftEnter': 'Shift+Enter',
       },
       en: {
         'nav': 'Enter newline',
@@ -1256,9 +1758,10 @@ window.__ModuleLoader__.load({
         'preset.dsh.desc': 'Disables the plugin on the spot and restores the current DSH settings',
         'preset.plugin': 'Plugin configuration',
         'preset.plugin.desc': 'User-defined configuration; adjust each key below',
-        'status.plugin': 'Active: Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = {shift}',
+        'status.plugin': 'Active: {map}',
         'status.dsh': 'Active: Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = line break',
-        'status.draft': 'Unsaved: Enter = {enter} · Ctrl/Cmd+Enter = {ctrl} · Shift+Enter = {shift} (applies after saving)',
+        'status.draft': 'Unsaved: {map} (applies after saving)',
+        'status.none': '(no keys)',
         'anchor.found': 'Composer anchor: detected',
         'anchor.missing': 'Composer anchor: not detected (DSH may have changed; see the console)',
         'anchor.unknown': 'Composer anchor: not detected yet (open a session and revisit this page)',
@@ -1287,14 +1790,29 @@ window.__ModuleLoader__.load({
         'io.copyFailed': 'Copy failed; select the text and copy it manually',
         'io.imported': 'Imported',
         'io.badJson': 'Could not parse the JSON; check what you pasted.',
-        'io.badFormat': 'Unsupported format: only format 1 is accepted.',
-        'io.badPlugin': 'This is not this plugin\'s configuration (plugin field mismatch).',
+        'io.badShape': 'This is not a configuration exported by this plugin: it needs exactly preset / bindings / disabled / extras, with the right types.',
+        'io.badChord': 'A recorded chord in this configuration is not legal; the import was refused.',
         'button.save': 'Save',
         'button.restoreDefault': 'Restore plugin default',
         'button.discard': 'Discard',
         'status.saved': 'Saved',
         'error.noNewline': 'At least one key must insert a line break, or the draft can never break a line.',
-        'error.allNewline': 'All three keys insert a line break, so the draft could never be sent from the keyboard.',
+        'error.allNewline': 'Every available key inserts a line break, so the draft could never be sent from the keyboard.',
+        'error.action': 'One key has an invalid action; pick an action again.',
+        'error.reserved': '{chord} belongs to the browser or the system, so the plugin can never see it. Pick another chord.',
+        'error.printable': '{chord} has no modifier and would eat real typing. Add Ctrl or Alt.',
+        'error.escape': 'Esc cancels recording and a deferred send, so it cannot be bound.',
+        'error.conflict': '{row} already uses this chord.',
+        'error.duplicate': 'This chord appears more than once in the configuration.',
+        'warn.altgr': 'On Windows Ctrl+Alt is AltGr; on some layouts this chord types a character instead.',
+        'chord.disable': 'Off',
+        'chord.disableAria': 'Turn {key} off inside the composer',
+        'chord.record': 'Record',
+        'chord.recording': 'Press a chord… (Esc cancels)',
+        'chord.remove': 'Remove {chord}',
+        'row.enter': 'Enter',
+        'row.ctrlEnter': 'Ctrl/Cmd+Enter',
+        'row.shiftEnter': 'Shift+Enter',
       },
     }
 
@@ -1304,19 +1822,6 @@ window.__ModuleLoader__.load({
       { value: 'steer', key: 'action.steer' },
       { value: 'queue', key: 'action.queue' },
     ]
-
-    /**
-     * Save-time rule: a usable map keeps at least one line break and one send.
-     * @param map - the draft bindings.
-     * @returns the refusal's translation key, or null when the map is usable.
-     */
-    function validateBindings(map) {
-      const values = GESTURES.map(gesture => map[gesture.id])
-      const breaks = values.filter(value => value === 'newline').length
-      if (breaks === 0) return 'error.noNewline'
-      if (breaks === values.length) return 'error.allNewline'
-      return null
-    }
 
     /** Page chrome mirrors the host settings pages, using host theme tokens. */
     const STYLE = {
@@ -1407,11 +1912,22 @@ window.__ModuleLoader__.load({
       },
       row: {
         display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '16px',
+        flexDirection: 'column',
+        gap: '8px',
         padding: '14px 0',
         borderBottom: '0.5px solid var(--dsw-alias-border-l2)',
+      },
+      rowHead: {
+        display: 'flex',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: '8px',
+      },
+      keys: {
+        display: 'flex',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: '6px',
       },
       key: {
         flex: 'none',
@@ -1426,8 +1942,70 @@ window.__ModuleLoader__.load({
         textAlign: 'center',
         whiteSpace: 'nowrap',
       },
+      keyMuted: {
+        color: 'var(--dsw-alias-label-tertiary)',
+        textDecoration: 'line-through',
+      },
+      chip: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+        padding: '2px 4px 2px 8px',
+        borderRadius: 'var(--dsw-radius-sm)',
+        background: 'var(--dsw-alias-bg-module-platform)',
+        color: 'var(--dsw-alias-label-secondary)',
+        fontFamily: 'var(--ds-font-family-code)',
+        fontSize: '12px',
+        lineHeight: '16px',
+        whiteSpace: 'nowrap',
+      },
+      chipText: {
+        fontFamily: 'inherit',
+      },
+      chipRemove: {
+        width: '16px',
+        height: '16px',
+        padding: '0',
+        border: 'none',
+        borderRadius: '50%',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-tertiary)',
+        font: 'inherit',
+        fontSize: '12px',
+        lineHeight: '16px',
+        cursor: 'pointer',
+      },
+      disableLabel: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+        fontSize: '12px',
+        lineHeight: '16px',
+        color: 'var(--dsw-alias-label-secondary)',
+        cursor: 'pointer',
+        whiteSpace: 'nowrap',
+      },
+      checkbox: {
+        width: '14px',
+        height: '14px',
+        margin: '0',
+        accentColor: 'var(--dsw-alias-brand-primary-new-color, #4d6bfe)',
+      },
+      rowWarn: {
+        margin: '0',
+        fontSize: '12px',
+        lineHeight: '18px',
+        color: 'var(--dsw-alias-state-warn-primary)',
+      },
+      rowError: {
+        margin: '0',
+        fontSize: '12px',
+        lineHeight: '18px',
+        color: 'var(--dsw-alias-state-error-primary)',
+      },
       select: {
         flex: 'none',
+        marginLeft: 'auto',
         minWidth: '148px',
         height: '32px',
         padding: '0 10px',
@@ -1631,33 +2209,86 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * One gesture row: key cap on the left, action select on the right.
-     * @param props - key cap, selected action, localized options and change handler.
-     * @returns the row element.
+     * One key chip: the chord as the keyboard spells it, removable when it is a
+     * recorded chord (the row's own key is fixed and not removable).
+     * @param props - label, muted state, and the remove handler.
+     * @returns the chip element.
      */
-    function GestureRow({ keyCap, value, label, options, onChange }) {
-      return h('div', { style: STYLE.row },
-        h('kbd', { style: STYLE.key }, keyCap),
-        h('select', {
-          style: STYLE.select,
-          value,
-          'aria-label': label,
-          onChange,
-        }, options.map(option => h('option', { key: option.value, value: option.value }, option.label))))
+    function KeyChip({ label, muted, onRemove, removeLabel }) {
+      return h('span', { style: muted ? { ...STYLE.chip, ...STYLE.keyMuted } : STYLE.chip },
+        h('span', { style: STYLE.chipText }, label),
+        onRemove === undefined ? null : h('button', {
+          type: 'button',
+          'aria-label': removeLabel,
+          style: STYLE.chipRemove,
+          onClick: onRemove,
+        }, '×'))
     }
 
     /**
-     * Build the portable export document from the saved configuration.
+     * One gesture row: the row's own key and its action, the disable switch, the
+     * recorded chords, and the record button.
+     * @param props - the row state and its handlers.
+     * @returns the row element.
+     */
+    function GestureRow({
+      keyCap, value, label, options, onChange,
+      disabled, disabledLabel, disabledAria, onToggleDisabled,
+      extras, removeLabel, onRemoveExtra,
+      armed, recordLabel, recordingLabel, onRecord,
+      warning, error,
+    }) {
+      return h('div', { style: STYLE.row },
+        h('div', { style: STYLE.rowHead },
+          h('kbd', { style: disabled ? { ...STYLE.key, ...STYLE.keyMuted } : STYLE.key }, keyCap),
+          h('label', { style: STYLE.disableLabel },
+            h('input', {
+              type: 'checkbox',
+              style: STYLE.checkbox,
+              checked: disabled,
+              'aria-label': disabledAria,
+              onChange: onToggleDisabled,
+            }),
+            h('span', null, disabledLabel)),
+          h('select', {
+            style: STYLE.select,
+            value,
+            'aria-label': label,
+            onChange,
+          }, options.map(option => h('option', { key: option.value, value: option.value }, option.label)))),
+        h('div', { style: STYLE.keys },
+          extras.map((chord, index) => h(KeyChip, {
+            key: chord,
+            label: formatChord(chord),
+            removeLabel: removeLabel(chord),
+            onRemove: () => { onRemoveExtra(index) },
+          })),
+          h('button', {
+            type: 'button',
+            style: { ...STYLE.smallButton, ...(armed ? STYLE.secondaryDisabled : STYLE.secondary) },
+            onClick: onRecord,
+          }, armed ? recordingLabel : recordLabel)),
+        warning === null ? null : h('p', { style: STYLE.rowWarn, role: 'status' }, warning),
+        error === null ? null : h('p', { style: STYLE.rowError, role: 'alert' }, error))
+    }
+
+    /**
+     * Build the portable export document from the saved configuration: the
+     * stored document itself, with no envelope and no version field.
      * @returns pretty-printed JSON.
      */
     function buildExportDocument() {
-      return JSON.stringify({ plugin: PLUGIN_NAME, format: 1, preset, bindings }, null, 2)
+      return JSON.stringify(liveConfig(), null, 2)
     }
 
     /**
-     * Parse an exported (or hand-written) configuration.
+     * Parse an exported (or hand-written, or pasted-from-backup) document.
+     *
+     * Strict on purpose: a pasted file is a promise, so every field must be
+     * present, of the right type and in the right shape. A refusal never writes
+     * anything.
      * @param text - JSON text from the textarea.
-     * @returns `{ bindings, preset? }`, or `{ error }` with a translation key.
+     * @returns `{ config }`, or `{ error }` with a translation key.
      */
     function parseImportDocument(text) {
       let raw
@@ -1667,17 +2298,40 @@ window.__ModuleLoader__.load({
         return { error: 'io.badJson' }
       }
       if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { error: 'io.badJson' }
-      if (raw.plugin !== undefined && raw.plugin !== PLUGIN_NAME) return { error: 'io.badPlugin' }
-      if (raw.format !== undefined && raw.format !== 1) return { error: 'io.badFormat' }
-      const envelope = raw.plugin !== undefined || raw.format !== undefined
-        || raw.preset !== undefined || raw.bindings !== undefined
-      const mapRaw = envelope ? raw.bindings : raw
-      if (mapRaw === null || typeof mapRaw !== 'object' || Array.isArray(mapRaw)) return { error: 'io.badJson' }
-      const next = normalizeBindings(mapRaw)
-      const refusal = validateBindings(next)
+      const fields = Object.keys(raw).sort().join(',')
+      if (fields !== 'bindings,disabled,extras,preset') return { error: 'io.badShape' }
+      if (raw.preset !== 'plugin' && raw.preset !== 'dsh') return { error: 'io.badShape' }
+      if (!isExactMap(raw.bindings) || !isExactMap(raw.disabled) || !isExactMap(raw.extras)) {
+        return { error: 'io.badShape' }
+      }
+      const config = { preset: raw.preset, bindings: {}, disabled: {}, extras: emptyExtras() }
+      for (const gesture of GESTURES) {
+        const action = raw.bindings[gesture.id]
+        if (!ACTIONS.includes(action)) return { error: 'io.badShape' }
+        config.bindings[gesture.id] = action
+        if (typeof raw.disabled[gesture.id] !== 'boolean') return { error: 'io.badShape' }
+        config.disabled[gesture.id] = raw.disabled[gesture.id]
+        const list = raw.extras[gesture.id]
+        if (!Array.isArray(list)) return { error: 'io.badShape' }
+        for (const entry of list) {
+          const chord = typeof entry === 'string' ? canonicalChord(entry) : null
+          if (chord === null) return { error: 'io.badChord' }
+          config.extras[gesture.id].push(chord)
+        }
+      }
+      const refusal = validateConfig(config)
       if (refusal !== null) return { error: refusal }
-      const nextPreset = raw.preset === 'dsh' || raw.preset === 'plugin' ? raw.preset : undefined
-      return { bindings: next, preset: nextPreset }
+      return { config }
+    }
+
+    /**
+     * @param value - a candidate map.
+     * @returns whether it carries exactly the three gesture keys.
+     */
+    function isExactMap(value) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+      const keys = Object.keys(value).sort().join(',')
+      return keys === 'ctrlEnter,enter,shiftEnter'
     }
 
     /**
@@ -1688,9 +2342,15 @@ window.__ModuleLoader__.load({
      * @returns the section content.
      */
     function SettingsPage({ t }) {
-      const [draft, setDraft] = useState(() => ({ ...bindings }))
+      // The draft is the whole document minus the preset: the preset switch
+      // applies immediately (it is the "hand every key back" panic button), so
+      // only the mapping is a draft waiting for Save.
+      const [draft, setDraft] = useState(() => copyConfig(liveConfig()))
       const [presetDraft, setPresetDraft] = useState(() => preset)
-      const [error, setError] = useState('')
+      const [error, setError] = useState(null)
+      const [rowError, setRowError] = useState(null)
+      const [rowWarning, setRowWarning] = useState(null)
+      const [armed, setArmed] = useState(null)
       const [saved, setSaved] = useState(false)
       const [ioText, setIoText] = useState('')
       const [ioStatus, setIoStatus] = useState('')
@@ -1700,30 +2360,48 @@ window.__ModuleLoader__.load({
       const [, setPageTick] = useState(0)
 
       useEffect(() => subscribePage(() => { setPageTick(tick => tick + 1) }), [])
+      // A page that unmounts mid-recording must not leave the window listener
+      // (and the modal keyboard state) behind.
+      useEffect(() => () => { cancelRecording() }, [])
 
       // Every hook is declared above this line, so the order is stable.
       const options = ACTION_OPTIONS.map(option => ({ value: option.value, label: t(option.key) }))
-      const dirty = !sameBindings(draft, bindings)
+      const live = liveConfig()
+      const dirty = !sameParts(draft, live)
       const busy = readBusyEnter()
       const busyMode = busy ?? 'queue'
       const dshEnter = t(busyMode === 'steer' ? 'action.steer' : 'action.queue')
       const dshChord = t(busyMode === 'steer' ? 'action.queue' : 'action.steer')
+      // The summary is grouped by action, not by row: it names the keys that
+      // still work. A disabled original key is simply absent, and the keys that
+      // share one action are listed together ("Alt+Enter, Shift+Enter = 排队发送"),
+      // so the line answers "which keys do what" at a glance.
+      const mappingLine = (parts) => {
+        const keysByAction = new Map(ACTIONS.map(action => [action, []]))
+        for (const gesture of GESTURES) {
+          const keys = []
+          if (!parts.disabled[gesture.id]) keys.push(gesture.keyCap)
+          for (const chord of parts.extras[gesture.id]) keys.push(formatChord(chord))
+          const action = parts.bindings[gesture.id]
+          if (!keysByAction.has(action)) keysByAction.set(action, [])
+          keysByAction.get(action).push(...keys)
+        }
+        const segments = []
+        for (const action of ACTIONS) {
+          const keys = keysByAction.get(action) ?? []
+          if (keys.length === 0) continue
+          segments.push(`${keys.join(', ')} = ${t(`action.${action}`)}`)
+        }
+        return segments.length === 0 ? t('status.none') : segments.join(' · ')
+      }
       const status = preset === 'dsh'
         ? t('status.dsh', { enter: dshEnter, ctrl: dshChord })
-        : t('status.plugin', {
-          enter: t(`action.${bindings.enter}`),
-          ctrl: t(`action.${bindings.ctrlEnter}`),
-          shift: t(`action.${bindings.shiftEnter}`),
-        })
-      // The first line is what a keystroke does right now (the saved map); the
-      // second appears only while the draft differs, so an edited select is
+        : t('status.plugin', { map: mappingLine(live) })
+      // The first line is what a keystroke does right now (the saved document);
+      // the second appears only while the draft differs, so an edited row is
       // never mistaken for a mapping that is already in effect.
       const draftStatus = dirty && presetDraft === 'plugin'
-        ? t('status.draft', {
-          enter: t(`action.${draft.enter}`),
-          ctrl: t(`action.${draft.ctrlEnter}`),
-          shift: t(`action.${draft.shiftEnter}`),
-        })
+        ? t('status.draft', { map: mappingLine(draft) })
         : null
       // Where the configuration lives decides what "Saved" actually promises,
       // so the box states it next to the mapping itself.
@@ -1737,9 +2415,9 @@ window.__ModuleLoader__.load({
             : host === 'unavailable'
               ? t('storage.localOnly')
               : t('storage.hostWaiting')
-      // The draft and the live map both count: either one off the factory map
-      // means there is something to restore.
-      const atPluginDefault = sameBindings(draft, DEFAULT_BINDINGS) && sameBindings(bindings, DEFAULT_BINDINGS)
+      // The draft and the live document both count: either one off the factory
+      // document means there is something to restore.
+      const atPluginDefault = sameParts(draft, defaultConfig()) && sameParts(live, defaultConfig())
       const anchorText = anchorWarningShown
         ? t('anchor.missing')
         : sawComposer || document.querySelectorAll(COMPOSER_SELECTOR).length > 0
@@ -1747,42 +2425,121 @@ window.__ModuleLoader__.load({
           : t('anchor.unknown')
 
       const change = (gesture, value) => {
-        setDraft(current => ({ ...current, [gesture]: value }))
-        setError('')
+        setDraft(current => ({ ...current, bindings: { ...current.bindings, [gesture]: value } }))
+        setError(null)
         setSaved(false)
       }
 
+      const toggleDisabled = (gesture) => {
+        setDraft(current => ({
+          ...current,
+          disabled: { ...current.disabled, [gesture]: !current.disabled[gesture] },
+        }))
+        setError(null)
+        setRowError(null)
+        setSaved(false)
+      }
+
+      const removeExtra = (gesture, index) => {
+        setDraft(current => {
+          const list = [...current.extras[gesture]]
+          list.splice(index, 1)
+          return { ...current, extras: { ...current.extras, [gesture]: list } }
+        })
+        setError(null)
+        setRowError(null)
+        setSaved(false)
+      }
+
+      const record = (gesture) => {
+        if (armed === gesture) {
+          cancelRecording()
+          setArmed(null)
+          return
+        }
+        cancelRecording()
+        setRowError(null)
+        setRowWarning(null)
+        setArmed(gesture)
+        startRecording(gesture, {
+          // Only the draft may decide a conflict: a chord recorded here and not
+          // saved yet must still block a second recording.
+          conflict: (chord) => {
+            const owner = ownerIn(draft, chord)
+            if (owner === null) return null
+            return { key: 'error.conflict', params: { row: t(`row.${owner.gesture}`) } }
+          },
+          accept: (chord, warning) => {
+            setDraft(current => ({
+              ...current,
+              extras: { ...current.extras, [gesture]: [...current.extras[gesture], chord] },
+            }))
+            setArmed(null)
+            setRowWarning(warning === null ? null : { gesture, key: warning, params: { chord: formatChord(chord) } })
+            setError(null)
+            setSaved(false)
+          },
+          reject: (refusal) => {
+            setArmed(null)
+            setRowError({ gesture, key: refusal.key, params: refusal.params })
+            setError(null)
+            setSaved(false)
+          },
+          stop: () => { setArmed(null) },
+        })
+      }
+
+      // A save, discard or import ends any recording: the chord that was being
+      // waited for belongs to a draft that is about to be replaced.
+      const disarm = () => {
+        cancelRecording()
+        setArmed(null)
+      }
+
       const discard = () => {
-        setDraft({ ...bindings })
-        setError('')
+        disarm()
+        setDraft(copyConfig(liveConfig()))
+        setError(null)
+        setRowError(null)
+        setRowWarning(null)
         setSaved(false)
       }
 
       const restoreDefault = () => {
-        writeBindings({ ...DEFAULT_BINDINGS })
-        setDraft({ ...bindings })
-        setError('')
+        disarm()
+        applyConfig(defaultConfig())
+        setDraft(copyConfig(liveConfig()))
+        setPresetDraft(preset)
+        setError(null)
+        setRowError(null)
+        setRowWarning(null)
         setSaved(true)
         setIoStatus('')
         setIoError('')
       }
 
       const save = () => {
-        const refusal = validateBindings(draft)
+        disarm()
+        const next = { preset: presetDraft, ...draft }
+        const refusal = validateConfig(next)
         if (refusal !== null) {
-          setError(t(refusal))
+          setError({ key: refusal })
           setSaved(false)
           return
         }
-        writeBindings(draft)
-        setError('')
+        applyConfig(next)
+        setDraft(copyConfig(liveConfig()))
+        setError(null)
+        setRowError(null)
+        setRowWarning(null)
         setSaved(true)
       }
 
       const choosePreset = (next) => {
-        writePreset(next)
+        disarm()
+        applyConfig({ ...liveConfig(), preset: next })
         setPresetDraft(preset)
-        setError('')
+        setError(null)
         setSaved(false)
         setIoStatus('')
         setIoError('')
@@ -1810,17 +2567,19 @@ window.__ModuleLoader__.load({
       }
 
       const importDoc = () => {
+        disarm()
         const result = parseImportDocument(ioText)
         if (result.error !== undefined) {
           setIoError(t(result.error))
           setIoStatus('')
           return
         }
-        writeBindings(result.bindings)
-        if (result.preset !== undefined) writePreset(result.preset)
-        setDraft({ ...bindings })
+        applyConfig(result.config)
+        setDraft(copyConfig(liveConfig()))
         setPresetDraft(preset)
-        setError('')
+        setError(null)
+        setRowError(null)
+        setRowWarning(null)
         setSaved(false)
         setIoError('')
         setIoStatus(t('io.imported'))
@@ -1868,14 +2627,33 @@ window.__ModuleLoader__.load({
           GESTURES.map(gesture => h(GestureRow, {
             key: gesture.id,
             keyCap: gesture.keyCap,
-            value: draft[gesture.id],
+            value: draft.bindings[gesture.id],
             label: t('select.aria', { key: gesture.keyCap }),
             options,
             onChange: (event) => { change(gesture.id, event.target.value) },
+            disabled: draft.disabled[gesture.id],
+            disabledLabel: t('chord.disable'),
+            disabledAria: t('chord.disableAria', { key: gesture.keyCap }),
+            onToggleDisabled: () => { toggleDisabled(gesture.id) },
+            extras: draft.extras[gesture.id],
+            removeLabel: (chord) => t('chord.remove', { chord: formatChord(chord) }),
+            onRemoveExtra: (index) => { removeExtra(gesture.id, index) },
+            armed: armed === gesture.id,
+            recordLabel: t('chord.record'),
+            recordingLabel: t('chord.recording'),
+            onRecord: () => { record(gesture.id) },
+            warning: rowWarning !== null && rowWarning.gesture === gesture.id
+              ? t(rowWarning.key, rowWarning.params)
+              : null,
+            error: rowError !== null && rowError.gesture === gesture.id
+              ? t(rowError.key, rowError.params)
+              : null,
           }))) : null,
-        presetDraft === 'plugin' && error !== '' ? h('p', { style: STYLE.error, role: 'alert' }, error) : null,
+        presetDraft === 'plugin' && error !== null
+          ? h('p', { style: STYLE.error, role: 'alert' }, t(error.key, error.params))
+          : null,
         presetDraft === 'plugin' ? h('div', { style: STYLE.actions },
-          saved && error === '' ? h('span', { style: STYLE.status, role: 'status' }, t('status.saved')) : null,
+          saved && error === null ? h('span', { style: STYLE.status, role: 'status' }, t('status.saved')) : null,
           h('button', {
             type: 'button',
             style: { ...STYLE.button, ...(atPluginDefault ? STYLE.secondaryDisabled : STYLE.secondary) },
@@ -1986,12 +2764,15 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale'],
       // Exposed for the bundled check (`npm test`); nothing in DSH reads it.
       __test: {
-        DEFAULT_BINDINGS, GESTURES, PRESET_KEY, STORAGE_KEY, SIDE_CHAT_KEY, VERSION,
-        HOST_NS, HOST_MIGRATED_KEY,
-        normalizeBindings, sameBindings, validateBindings,
+        DEFAULT_BINDINGS, DEFAULT_DISABLED, GESTURES, ORIGINAL_CHORDS, VERSION,
+        CONFIG_KEY, LEGACY_BINDINGS_KEY, LEGACY_PRESET_KEY, SIDE_CHAT_KEY, HOST_NS, DISABLED,
+        normalizeBindings, sameBindings, normalizeConfig, sameConfig, sameParts,
+        validateConfig, defaultConfig, copyConfig,
+        chordOf, canonicalChord, parseChord, formatChord, chordProblem, chordWarning, ownerIn,
         buildExportDocument, parseImportDocument,
-        menuState, gestureOf, isComposerShaped, getStatus,
+        menuState, isComposerShaped, getStatus,
         findSideChatNamespace, projectSideChatMode, readSideChatMode,
+        isOriginalChord, liveConfig,
       },
       apply(ctx) {
         ctx.effect(() => {
@@ -2006,6 +2787,9 @@ window.__ModuleLoader__.load({
             window.removeEventListener('compositionend', onCompositionEnd, true)
             window.removeEventListener('blur', onBlur)
             resetComposition()
+            // A reload while a chord is being recorded must not leave the
+            // recorder's capture listener behind.
+            cancelRecording()
           }
         }, 'composer-enter-newline: composer keydown remap')
 
@@ -2058,7 +2842,7 @@ window.__ModuleLoader__.load({
           }
         }, 'composer-enter-newline: diagnostics')
 
-        console.info(LOG, 'active', { preset, bindings: { ...bindings } })
+        console.info(LOG, 'active', { preset, bindings: { ...bindings }, disabled: { ...disabled }, extras: liveConfig().extras })
 
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
