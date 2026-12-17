@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
     /** The highlight reaches the DOM only through this attribute. */
     const HIGHLIGHT_ATTR = 'aria-activedescendant'
     /** Package version exposed by the diagnostics API (`npm test` keeps it honest). */
-    const VERSION = '1.6.0'
+    const VERSION = '1.6.1'
     /** Mirrors DSH's own `composingUntil = Date.now() + 10`, with a 2ms margin. */
     const COMPOSITION_GRACE_MS = 12
     /** Replayed events, so the capture listener ignores its own dispatches. */
@@ -668,6 +668,11 @@ window.__ModuleLoader__.load({
      * and live, whether the switch is on or off. The switch turns itself off
      * when the mode it sees can only have come from the user editing the side
      * card's page — never merely because a write is still in flight.
+     *
+     * dsh-better-sidebar 0.34 replaced that side-chat composer with the official
+     * one, which uses DSH's host composer and no longer reads
+     * `pluginSettings.sidechat.submitKey`. That composer is already covered by
+     * this plugin's main mapping, so the old projection is disabled there.
      */
 
     /** Storage key of the follow switch (independent of the binding map). */
@@ -682,6 +687,10 @@ window.__ModuleLoader__.load({
     let sideChatMode = null
     /** How many namespaces the settings document reports (detection diagnostics). */
     let sideChatNamespaces = null
+    /** True when the side card is present but has retired its own submit-key setting. */
+    let sideChatUnsupported = false
+    /** Re-run side-card discovery when the sidebar service becomes available. */
+    let rescanSideChat = null
     /** The mode this plugin last wrote or adopted; a different one is a user edit. */
     let sideChatOwnedMode = null
     /** Whether the follow switch is on; off by default and persisted. */
@@ -762,6 +771,20 @@ window.__ModuleLoader__.load({
     function readSideChatMode(value) {
       if (value === null || value === undefined) return null
       return value.pluginSettings?.sidechat?.submitKey === 'mod-enter' ? 'mod-enter' : 'enter'
+    }
+
+    /**
+     * Whether this dsh-better-sidebar version still exposes the side chat's own
+     * submit-key setting. Version 0.34 moved side chats onto the official host
+     * composer and dropped that setting. Unknown versions keep the legacy path.
+     * @param version - `betterSidebar.version`, or undefined when unavailable.
+     * @returns whether the legacy projection may be used.
+     */
+    function sidebarSupportsSideChatSubmit(version) {
+      if (typeof version !== 'string') return true
+      const match = /^(\d+)\.(\d+)/.exec(version)
+      if (match === null) return true
+      return Number(match[1]) === 0 && Number(match[2]) < 34
     }
 
     /**
@@ -898,9 +921,10 @@ window.__ModuleLoader__.load({
      * Discover the side card from the settings mirror and (re)attach when the
      * document reports it, because describe only lists live plugin rows.
      * @param configForms - the settings forms service.
+     * @param readSidebarVersion - reads `ctx.get('betterSidebar')?.version`.
      * @returns the teardown for both subscriptions.
      */
-    function watchSideChat(configForms) {
+    function watchSideChat(configForms, readSidebarVersion = () => undefined) {
       let offForm = null
       let offMirror = null
       const discover = () => {
@@ -912,6 +936,23 @@ window.__ModuleLoader__.load({
         }
         const namespace = findSideChatNamespace(view)
         sideChatNamespaces = Array.isArray(view?.namespaces) ? view.namespaces.length : null
+        if (!sidebarSupportsSideChatSubmit(readSidebarVersion())) {
+          const changed = !sideChatUnsupported || sideChatNamespace !== null || offForm !== null
+          if (offForm !== null) {
+            offForm()
+            offForm = null
+          }
+          sideChatUnsupported = true
+          sideChatNamespace = null
+          sideChatMode = null
+          if (sideChatFollow) {
+            sideChatFollow = false
+            persist(SIDE_CHAT_KEY, 'off')
+          }
+          if (changed) notifyPage()
+          return
+        }
+        sideChatUnsupported = false
         if (namespace === null) {
           if (offForm !== null) {
             offForm()
@@ -925,12 +966,14 @@ window.__ModuleLoader__.load({
         offForm = attachSideChat(configForms, namespace)
       }
       discover()
+      rescanSideChat = discover
       try {
         offMirror = configForms.describe().subscribe(discover)
       } catch {
         offMirror = null
       }
       return () => {
+        if (rescanSideChat === discover) rescanSideChat = null
         if (offForm !== null) offForm()
         if (offMirror !== null) offMirror()
       }
@@ -1638,10 +1681,11 @@ window.__ModuleLoader__.load({
         hostRevision,
         storage: host === 'synced' ? 'host' : storageFailed ? 'volatile' : 'local',
         sideChat: {
-          present: sideChatNamespace !== null,
+          present: sideChatNamespace !== null || sideChatUnsupported,
           mode: sideChatMode,
           follow: sideChatFollow,
           namespaces: sideChatNamespaces,
+          unsupported: sideChatUnsupported,
           sync: sideChatConflict ? 'conflict' : sideChatRejected ? 'rejected' : sideChatFollow ? 'on' : 'off',
         },
       }
@@ -1700,6 +1744,7 @@ window.__ModuleLoader__.load({
         'sideChat.title': '侧边对话 (dsh-better-sidebar)',
         'sideChat.missing': '未检测到 dsh-better-sidebar: 安装并启用它之后, 这里会显示侧边对话的发送键',
         'sideChat.loading': '正在读取侧边栏设置...',
+        'sideChat.unsupported': 'dsh-better-sidebar 0.34+ 已改用官方侧边对话 (Host composer), 不再提供独立的发送键设置; 本插件的按键映射会直接作用于它的输入框',
         'sideChat.mode.enter': '侧边对话发送键: Enter 发送 · Shift+Enter 换行',
         'sideChat.mode.modEnter': '侧边对话发送键: Ctrl/Cmd+Enter 发送 · Enter 与 Shift+Enter 换行',
         'sideChat.follow': '跟随本插件的映射',
@@ -1768,6 +1813,7 @@ window.__ModuleLoader__.load({
         'sideChat.title': 'Side chat (dsh-better-sidebar)',
         'sideChat.missing': 'dsh-better-sidebar was not found; install and enable it to see its submit key here.',
         'sideChat.loading': 'Reading the side card settings…',
+        'sideChat.unsupported': 'dsh-better-sidebar 0.34+ now uses the official side chat on DSH\'s host composer and no longer has its own submit-key setting; this plugin\'s key map applies to that composer directly.',
         'sideChat.mode.enter': 'Side-chat submit key: Enter sends · Shift+Enter breaks the line (read-only, always the side card\'s own setting)',
         'sideChat.mode.modEnter': 'Side-chat submit key: Ctrl/Cmd+Enter sends · Enter and Shift+Enter break the line (read-only, always the side card\'s own setting)',
         'sideChat.follow': 'Follow this plugin\'s mapping',
@@ -2675,11 +2721,13 @@ window.__ModuleLoader__.load({
         h('p', {
           style: sideChatMode === null ? STYLE.sideChatMissing : STYLE.sideChatMode,
           role: 'status',
-        }, sideChatNamespace === null
-          ? t('sideChat.missing')
-          : sideChatMode === null
-            ? t('sideChat.loading')
-            : t(sideChatMode === 'mod-enter' ? 'sideChat.mode.modEnter' : 'sideChat.mode.enter')),
+        }, sideChatUnsupported
+          ? t('sideChat.unsupported')
+          : sideChatNamespace === null
+            ? t('sideChat.missing')
+            : sideChatMode === null
+              ? t('sideChat.loading')
+              : t(sideChatMode === 'mod-enter' ? 'sideChat.mode.modEnter' : 'sideChat.mode.enter')),
         sideChatMode === null ? null : h('div', { style: STYLE.sideChatRow },
           h('button', {
             type: 'button',
@@ -2771,7 +2819,7 @@ window.__ModuleLoader__.load({
         chordOf, canonicalChord, parseChord, formatChord, chordProblem, chordWarning, ownerIn,
         buildExportDocument, parseImportDocument,
         menuState, isComposerShaped, getStatus,
-        findSideChatNamespace, projectSideChatMode, readSideChatMode,
+        findSideChatNamespace, projectSideChatMode, readSideChatMode, sidebarSupportsSideChatSubmit,
         isOriginalChord, liveConfig,
       },
       apply(ctx) {
@@ -2800,6 +2848,13 @@ window.__ModuleLoader__.load({
         // own row, which holds the shared configuration.
         let stopSideChat = null
         let stopHost = null
+        const readSidebarVersion = () => {
+          try {
+            return typeof ctx.get === 'function' ? ctx.get('betterSidebar')?.version : undefined
+          } catch {
+            return undefined
+          }
+        }
         if (typeof ctx.inject === 'function') {
           ctx.inject(['configForms'], (scope) => {
             try {
@@ -2808,7 +2863,7 @@ window.__ModuleLoader__.load({
               conversationForm = null
             }
             try {
-              stopSideChat = watchSideChat(scope.configForms)
+              stopSideChat = watchSideChat(scope.configForms, readSidebarVersion)
             } catch {
               stopSideChat = null
             }
@@ -2817,6 +2872,11 @@ window.__ModuleLoader__.load({
             } catch {
               stopHost = null
             }
+          })
+          // A sidebar installed after this plugin can provide its service after
+          // the settings mirror already loaded; re-read its version then.
+          ctx.inject(['betterSidebar'], () => {
+            if (rescanSideChat !== null) rescanSideChat()
           })
         }
         ctx.effect(() => () => {

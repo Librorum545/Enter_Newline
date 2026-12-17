@@ -1,6 +1,6 @@
 {
   "name": "dsh-enter-newline",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Two composer key configurations: the plugin configuration maps Enter to a line break, Ctrl/Cmd+Enter to steer and Shift+Enter to queue, records any number of extra chords per row, and can turn an original key off inside the composer; the default configuration hot-disables the plugin and hands every key back to DSH. The whole document lives in the Host settings document (one copy per profile, shared by every browser) with browser storage as the offline cache; includes a one-click restore of the plugin default and JSON export/import of the same document.",
   "license": "MIT",
   "author": "Librorum",
@@ -29,7 +29,7 @@
   ],
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.2.2-rc.5 <0.3.0-0"
+    "dsh": ">=0.2.2-rc.5 <0.4.0-0"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.19.0"

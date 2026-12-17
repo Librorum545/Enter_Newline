@@ -132,7 +132,7 @@ const createPlugin = () => registration.factory(name => {
 })
 
 const mount = ({
-  bindings, preset, disabled, extras, config, legacy, busyEnter, sidebar, sidechatFollow, host,
+  bindings, preset, disabled, extras, config, legacy, busyEnter, sidebar, sidebarVersion, sidechatFollow, host,
 } = {}) => {
   listeners = []
   disposers.length = 0
@@ -217,8 +217,14 @@ const mount = ({
     // exercises that teardown (the diagnostics API must disappear with it).
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') disposers.push(dispose) },
     inject(deps, callback) {
-      if (!deps.includes('configForms')) return
-      callback({ configForms, effect() {} })
+      if (deps.includes('configForms')) callback({ configForms, effect() {} })
+      else if (deps.includes('betterSidebar') && sidebarVersion !== undefined) {
+        callback({ betterSidebar: { version: sidebarVersion }, effect() {} })
+      }
+    },
+    get(name) {
+      if (name === 'betterSidebar' && sidebarVersion !== undefined) return { version: sidebarVersion }
+      return undefined
     },
     locale: {
       register(ns, dicts) {
@@ -507,7 +513,7 @@ assert.deepEqual(Object.keys(zh).sort(), [
   'select.aria',
   'sideChat.conflict', 'sideChat.follow', 'sideChat.limit',
   'sideChat.loading', 'sideChat.missing', 'sideChat.mode.enter', 'sideChat.mode.modEnter',
-  'sideChat.rejected', 'sideChat.synced', 'sideChat.title',
+  'sideChat.rejected', 'sideChat.synced', 'sideChat.title', 'sideChat.unsupported',
   'status.draft', 'status.dsh', 'status.none', 'status.plugin', 'status.saved',
   'storage.host', 'storage.hostOffline', 'storage.hostRejected', 'storage.hostWaiting',
   'storage.localOnly', 'storage.volatile',
@@ -776,6 +782,7 @@ assert.deepEqual(api.getStatus().sideChat, {
   mode: null,
   follow: false,
   namespaces: 0,
+  unsupported: false,
   sync: 'off',
 })
 assert.equal(api.getStatus().preset, 'plugin')
@@ -1263,7 +1270,14 @@ const switcher = pageTree => buttons(pageTree).find(el => el.props.role === 'swi
 const sideModeOf = () => fakeWindow.__dshEnterNewline.getStatus().sideChat
 
 // Units: namespace discovery by schema shape, and the projection rule.
-const { findSideChatNamespace, projectSideChatMode, readSideChatMode } = first.plugin.__test
+const {
+  findSideChatNamespace, projectSideChatMode, readSideChatMode, sidebarSupportsSideChatSubmit,
+} = first.plugin.__test
+assert.equal(sidebarSupportsSideChatSubmit(undefined), true, 'unknown sidebar versions keep the legacy path')
+assert.equal(sidebarSupportsSideChatSubmit('0.33.0'), true, '0.33 still owns its submit-key setting')
+assert.equal(sidebarSupportsSideChatSubmit('0.34.0'), false, '0.34 moved side chats to the host composer')
+assert.equal(sidebarSupportsSideChatSubmit('0.35.1'), false, '0.35.1 no longer reads submitKey')
+assert.equal(sidebarSupportsSideChatSubmit('1.0.0'), false, 'a future major keeps the retired setting off')
 assert.equal(findSideChatNamespace(undefined), null)
 assert.equal(findSideChatNamespace({ namespaces: [{ ns: 'ui-chat', schema: { dict: { busyEnter: {} } } }] }), null)
 // The Host sends schemastery's compressed envelope, so the root node is refs[uid].
@@ -1309,7 +1323,9 @@ tree = suite.render()
 dict = suite.dict
 assert.ok(textOf(tree).includes(dict['sideChat.missing']), 'a missing side card is stated')
 assert.equal(switcher(tree), undefined, 'no switch without a side card')
-assert.deepEqual(sideModeOf(), { present: false, mode: null, follow: false, namespaces: 0, sync: 'off' })
+assert.deepEqual(sideModeOf(), {
+  present: false, mode: null, follow: false, namespaces: 0, unsupported: false, sync: 'off',
+})
 
 // A detected side card shows its own mode, read-only, while following is off.
 suite = mountPage({ sidebar: 'enter' })
@@ -1425,6 +1441,29 @@ assert.equal(suite.sidebarForm.calls.length, 1, 'booting with following on re-pr
 assert.equal(suite.sidebarForm.calls[0][0].value, 'mod-enter')
 assert.equal(sideModeOf().follow, true)
 assert.equal(sideModeOf().mode, 'mod-enter')
+
+// dsh-better-sidebar 0.34 moved side chats onto the official host composer and
+// dropped pluginSettings.sidechat.submitKey. The retired switch must disappear
+// and nothing may be written; the main composer map already covers that composer.
+suite = mountPage({ sidebar: 'mod-enter', sidebarVersion: '0.35.1', sidechatFollow: true })
+tree = suite.render()
+dict = suite.dict
+assert.equal(sideModeOf().present, true, 'the sidebar is still detected')
+assert.equal(sideModeOf().unsupported, true)
+assert.equal(sideModeOf().mode, null)
+assert.equal(sideModeOf().follow, false, 'the retired follow switch is turned off')
+assert.equal(storage.get(SIDE_CHAT_KEY), 'off')
+assert.equal(suite.sidebarForm.calls.length, 0, 'the retired setting is never written')
+assert.equal(switcher(tree), undefined, 'no follow switch is offered')
+assert.ok(textOf(tree).includes(dict['sideChat.unsupported']))
+assert.ok(!textOf(tree).includes(dict['sideChat.mode.modEnter']), 'the stale submit key is not reported')
+
+// An old sidebar that still owns the setting keeps the projection path.
+suite = mountPage({ sidebar: 'enter', sidebarVersion: '0.33.0' })
+tree = suite.render()
+assert.equal(sideModeOf().unsupported, false)
+assert.equal(sideModeOf().present, true)
+assert.equal(switcher(tree).props['aria-checked'], false)
 
 // --- Host settings (one shared configuration per profile) -------------------
 assert.equal(first.plugin.__test.HOST_NS, 'composer-enter-newline', 'the namespace is the Loader entry id')

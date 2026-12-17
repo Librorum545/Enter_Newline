@@ -1,6 +1,6 @@
 # Enter 换行 / Enter newline
 
-一个配置 DeepSeek Harness (DSH) 输入框的发送键的插件：启用后默认 Enter 不再发送，而是插入换行；发送交给 Ctrl/Cmd+Enter (插话) 与 Shift+Enter (排队)。它不替换输入框、不读写草稿、也不直接调用发送按钮，只把按键重放成 composer 原本认识的手势，所以附件、引用、命令 chip、撤销历史和输入法组合态都沿用原实现
+一个配置 DeepSeek Harness (DSH) 输入框的发送键的插件：启用后默认 Enter 不再发送，而是插入换行；发送交给 Ctrl/Cmd+Enter (插话) 与 Shift+Enter (排队)。它不替换输入框、不读写草稿、也不直接调用发送按钮，只把按键重放成 composer 原本认识的手势，所以附件、引用、命令 chip (详情请查看[斜杠命令](#斜杠命令（`/`）什么时候执行)一节)、撤销历史和输入法组合态都沿用原实现
 
 插件的核心是两套整体配置：
 
@@ -20,10 +20,10 @@
 - **补全菜单三态**：有高亮候选时让给菜单；菜单打开但没有高亮时，宿主会把它误判成提交，插件直接吞掉（不发、不换行）；没有菜单才按映射执行。页面别处的 listbox 不会让当前输入框失效
 - **改版失败安全**：`[data-composer-input]` 不存在时只告警一次，并在输入框卡片内吞掉发送类 Enter（含 Ctrl/Cmd+Enter）——宁可“回车没反应”，也不把半截草稿发出去；Shift+Enter 仍由宿主换行
 - **全 composer 生效**：主输入框和右侧边栏的子智能体会话一视同仁；只改前端按键映射，不改变 Host 的投递语义。
-- **侧边对话联动（可选）**：装了 `dsh-better-sidebar` 时，设置页会以只读方式显示它侧边对话当前的发送键，并可打开「跟随本插件的映射」——打开后本插件的 Enter 语义会被投影写入侧边栏自己的设置（Enter 换行 → 侧边栏改用 Ctrl/Cmd+Enter 发送），全程走它自己的按键实现，不抢键、不替换输入框
+- **侧边对话联动（可选，仅旧版侧边栏）**：`dsh-better-sidebar` 0.33 及更早版本仍自带侧边对话的独立输入框与发送键；装了这类版本时，设置页会以只读方式显示它侧边对话当前的发送键，并可打开「跟随本插件的映射」——打开后本插件的 Enter 语义会被投影写入侧边栏自己的设置（Enter 换行 → 侧边栏改用 Ctrl/Cmd+Enter 发送），全程走它自己的按键实现，不抢键、不替换输入框。`dsh-better-sidebar` 0.34+ 已改用官方侧边对话的 Host composer，本插件的主输入框映射会直接生效，旧联动自动停用
 - **可观测和迁移**：`window.__dshEnterNewline` 暴露预设、映射、停用开关、等价键、`busyEnter`、锚点状态、持久化位置、最近一次按键决策与菜单拦截计数；设置页「复制诊断」一键取快照。配置可导出/导入同一份 JSON 文档；浏览器存储写失败时页面会明说“只在本次会话生效”，不谎报已保存，恢复写入后提示自动撤掉
 - **配置跟着 profile 走**：整份配置写进 Host 的用户设置文档（一条插件行一份），桌面端和任何打开同一 profile 的浏览器共用同一份；`localStorage` 是离线缓存与回退。1.6 不再做版本迁移，只保留一条只读的种子：新存储键缺失时把 1.5 的两个旧键读一次，保证升级后首启显示的是你原来的配置而不是默认值
-- **轻量**：只有一个直接依赖 `@deepseek-ai/schemastery`（Host 用它声明可写入的设置 schema，DSH 0.2.2 自带 3.19.0）；键位逻辑仍在浏览器半件 `client.js` (约 112 KB，含注释)，无构建步骤，用 `link:` 安装时改完保存约半秒热加载
+- **轻量**：只有一个直接依赖 `@deepseek-ai/schemastery`（Host 用它声明可写入的设置 schema，DSH 0.2.2 与 0.3.0-rc.3 自带 3.19.0）；键位逻辑仍在浏览器半件 `client.js` (约 112 KB，含注释)，无构建步骤，用 `link:` 安装时改完保存约半秒热加载
 
 ## 安装
 
@@ -35,11 +35,13 @@ dsh plugin --profile web add dsh-enter-newline
 dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
 ```
 
-桌面端的 profile 由应用自己的插件管理器管理：在 **设置 → 插件** 的安装入口填入 `dsh-enter-newline`。首次安装（新增了一条 Host 插件行）需要重启桌面端；只是更新本仓库的 `client.js` 时不用——DSH 0.2.x 的 client-hmr 会热加载（见「热加载」一节）。
+桌面端的 profile 由应用自己的插件管理器管理：在 **设置 → 插件** 的安装入口填入 `dsh-enter-newline`。首次安装（新增了一条 Host 插件行）需要重启桌面端；只是更新本仓库的 `client.js` 时不用——DSH 0.2.x 与 0.3.x 的 client-hmr 会热加载（见「热加载」一节）。
 
-要求 DSH `>=0.2.2-rc.5 <0.3.0-0`，见 `package.json` 的 `engines.dsh`。
+要求 DSH `>=0.2.2-rc.5 <0.4.0-0`：同时支持 0.2.x 与 0.3.x，见 `package.json` 的 `engines.dsh`。
 
-本插件唯一的直接依赖是 `@deepseek-ai/schemastery`（Host 声明可写入设置 schema 用的就是它，DSH 0.2.2 自带 3.19.0）。npm 安装会一并装上；用 `link:` 把本仓库挂进 profile 时不装依赖，插件会去 profile 的 `node_modules` 里找（DSH 自己的包通常已经把它带进来）。万一找不到，插件照常工作，只是退回浏览器本地配置：设置页会显示「仅本浏览器」，控制台会有一条告警。
+DSH 0.3.0-rc.3 本身要求 Node `^24.22.3 || >=26.13.1`，但插件不依赖新的 Node API，`engines.node` 仍保留 `>=20`。
+
+本插件唯一的直接依赖是 `@deepseek-ai/schemastery`（Host 声明可写入设置 schema 用的就是它，DSH 0.2.2 与 0.3.0-rc.3 自带 3.19.0）。npm 安装会一并装上；用 `link:` 把本仓库挂进 profile 时不装依赖，插件会去 profile 的 `node_modules` 里找（DSH 自己的包通常已经把它带进来）。万一找不到，插件照常工作，只是退回浏览器本地配置：设置页会显示「仅本浏览器」，控制台会有一条告警。
 
 ## 两套配置
 
@@ -95,10 +97,10 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
 - 三行配置，每行从左到右：本行的原键（停用后变灰并加删除线）、「停用」勾选框、已录制的等价键 chips、`录制` 按钮；右侧是本行的动作下拉。
 - 行内错误就地显示：录制失败（保留键/已占用/无修饰可打印键/Esc）、AltGr 提示、保存校验失败（没有换行/没有发送）。错误不写存储，也不改动已保存的配置。
 - 「输入框锚点: 已检测到 / 未检测到」：DSH 改版导致 `[data-composer-input]` 不存在时会提示，并在控制台告警一次。
-- 「侧边对话（dsh-better-sidebar）」：检测到它已启用时，一行只读文案显示它当前的发送键（`Enter 发送` 或 `Ctrl/Cmd+Enter 发送`），无论跟随开关开不开都跟着它的设置实时变化；开关只决定「要不要把本插件的新映射写过去」。它只有两态，所以只同步**哪个键发送**：本插件 Enter 是换行时侧边栏用 Ctrl/Cmd+Enter 发送，Enter 是发送时侧边栏用 Enter 发送，Shift+Enter 在那边始终换行。开关状态存在 `composer-enter-newline:sidechat-sync`，不随导出/导入迁移。
+- 「侧边对话（dsh-better-sidebar）」：旧版（0.33 及更早）检测到它已启用时，一行只读文案显示它当前的发送键（`Enter 发送` 或 `Ctrl/Cmd+Enter 发送`），无论跟随开关开不开都跟着它的设置实时变化；开关只决定「要不要把本插件的新映射写过去」。它只有两态，所以只同步**哪个键发送**：本插件 Enter 是换行时侧边栏用 Ctrl/Cmd+Enter 发送，Enter 是发送时侧边栏用 Enter 发送，Shift+Enter 在那边始终换行。开关状态存在 `composer-enter-newline:sidechat-sync`，不随导出/导入迁移。0.34+ 已改用官方侧边对话的 Host composer，不再有独立的发送键设置：这里只显示已停用的说明，不显示开关，也不写设置；官方侧边对话的输入框由本插件的主映射直接接管。
 - 「导出 / 导入」：导出当前已保存的整份文档为 JSON；粘贴同一形状的 JSON 后点「导入」立即生效。
 
-导出格式（就是存储文档本身，没有任何信封与版本字段）：
+导出内容范例：
 
 ```json
 {
@@ -109,7 +111,9 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
 }
 ```
 
-`extras` 里是录制下来的组合键，按录制顺序排列。导入**只认这一种形状**：四个字段必须齐全、类型正确、每个组合键合法且只用一次、映射仍能换行与发送；任何一项不满足都拒绝且不写存储。1.3–1.5 的 `{ plugin, format: 1, … }` 信封与裸 `{ enter, ctrlEnter, shiftEnter }` 映射**不再接受**——旧导出文件请重新导出一次。手写的文件可以省掉修饰键大小写（`alt+enter` 会被规范成 `Alt+Enter`），写错或非法的组合键会被拒绝而不是猜测。
+`extras` 里是录制下来的组合键，按录制顺序排列。导入**只认这一种形状**：四个字段必须齐全、类型正确、每个组合键合法且只用一次、映射仍能换行与发送；任何一项不满足都拒绝且不写存储。会自动识别修饰键大小写（例如 `alt+enter` 会被自动规范成 `Alt+Enter`）
+
+插件旧版本 1.3–1.5 的 `{ plugin, format: 1, … }` 信封与裸 `{ enter, ctrlEnter, shiftEnter }` 映射**不再接受**，旧配置都需要重新导出。
 
 映射与配置保存在 **Host 的用户设置文档**里（这条插件行的 `config`，即 profile 的 `cordis.patch.yml` 里那一块），所以同一个 profile 的桌面端与任何浏览器看到的是同一份配置；改一次，另一处刷新即跟上。
 
@@ -207,7 +211,7 @@ window.__dshEnterNewline.inspect()        // 快照的格式化 JSON
 | `host` | Host 持久化状态：`synced`（已同步）/ `local`（Host 还没答复，先用本地）/ `rejected`（Host 拒绝写入）/ `offline`（连不上 Host）/ `unavailable`（没有 Host 设置服务） |
 | `hostRevision` | 最近一次 Host 快照的 revision（诊断并发写入用），未读到时为 `null` |
 | `storage` | `host`（配置在 Host 文档里）/ `local`（只在本浏览器）/ `volatile`（浏览器存储也不可用，仅本次会话） |
-| `sideChat` | 侧边对话联动：`{ present, mode, follow, namespaces, sync }`。`present` = 检测到 `dsh-better-sidebar`；`mode` = 它当前的发送键（`enter` / `mod-enter` / `null`）；`follow` = 跟随开关；`namespaces` = 设置文档报告的命名空间条数（排查“未检测到”用，`null` 表示还没读到）；`sync` = `off` / `on` / `rejected` / `conflict` |
+| `sideChat` | 侧边对话联动：`{ present, mode, follow, namespaces, unsupported, sync }`。`present` = 检测到 `dsh-better-sidebar`；`mode` = 它当前的发送键（`enter` / `mod-enter` / `null`）；`follow` = 跟随开关；`namespaces` = 设置文档报告的命名空间条数（排查“未检测到”用，`null` 表示还没读到）；`unsupported` = 检测到 0.34+ 已移除独立的发送键设置（旧联动停用，`mode` 为 `null`）；`sync` = `off` / `on` / `rejected` / `conflict` |
 
 `lastKey.decision` 取值：`preset-dsh`、`composing`、`readonly`、`menu-pick`、`menu-blocked`、`newline`、`native-newline`、`steer`、`queue`、`disabled`、`ime-deferred`、`anchor-missing-blocked`。没有命中的键不记录（`lastKey` 保持上一次的值）。
 
@@ -242,7 +246,7 @@ window.__dshEnterNewline.inspect()        // 快照的格式化 JSON
 - 浏览器存储不可用时（隐私模式、配额满）设置只对本次会话生效：设置页会明确提示，`getStatus().storage` 显示 `volatile`；之后只要有一次写入成功，提示会自动撤掉、`storage` 回到 `local`/`host`，不会一直挂着过期警告。
 - Host 写入被拒或连不上时，页面会保留本地值并提示「Host 未接受写入 / 连不上 Host 设置」，`getStatus().host` 变成 `rejected` / `offline`；下一次成功保存会把文档补上。这期间不会用 Host 的旧值把你的改动顶回去。
 - Host 半件声明了 `Config` schema（`preset` + 三个动作字段 + `disabled` + `extras`，全部 volatile）；装了 `link:` 又解析不到 `@deepseek-ai/schemastery` 时它会退化为“没有 Host 持久化”——插件不受影响，页面显示「仅本浏览器」。
-- 侧边对话联动依赖 `dsh-better-sidebar` 的 `pluginSettings.sidechat.submitKey`（它声明为开放字段）。它只有「发送 / 换行」两态，所以只同步 Enter 的语义，第三个键（Shift+Enter）在侧边对话里始终是换行；「停用」只作用于本插件的 composer，侧边栏的投影仍按 Enter 那一行的动作计算。它的客户端只在启动时读一次设置，写入后可能要刷新页面或重开面板才生效（它自己改设置是即时生效的）。
+- 侧边对话联动只适用于 `dsh-better-sidebar` 0.33 及更早版本（依赖 `pluginSettings.sidechat.submitKey`，它声明为开放字段）。它只有「发送 / 换行」两态，所以只同步 Enter 的语义，第三个键（Shift+Enter）在侧边对话里始终是换行；「停用」只作用于本插件的 composer，侧边栏的投影仍按 Enter 那一行的动作计算。它的客户端只在启动时读一次设置，写入后可能要刷新页面或重开面板才生效（它自己改设置是即时生效的）。0.34+ 已把侧边对话移到官方 Host composer 并移除这个设置，插件会按 `betterSidebar.version` 自动停用旧联动（`sideChat.unsupported: true`），不再显示或写入该设置；官方侧边对话的输入框就是主 composer，由本插件的按键映射直接接管。
 - 跟随开关打开期间，如果你在侧边栏自己的设置页改了发送键，本插件会把手动改动认作「你另有选择」，自动关掉跟随并提示——它不会两个方向互相覆盖。开关关掉时本插件不写它的设置，只读显示。
 - 内置的「繁忙时的发送行为」说明文字由 `ui-conversation` 拥有，插件无法替换（同一 locale 命名空间与语言只允许一个所有者）；想改那段文字只能走 DSH 上游。
 - 浏览器半件由 client-hmr 热加载（见「热加载」）；Host 半件与插件行的增删仍需要重启桌面端。
@@ -269,7 +273,7 @@ window.__dshEnterNewline.inspect()        // 快照的格式化 JSON
 - Host 持久化：Host 有值时以它为准并镜像进本地缓存（含 `disabled`/`extras`）、只有四个旧字段的文档取默认值且不写入、Host 不可用时完全退回本地、保存/切预设/导入各写入一次（导入合并成一次，op 形状为 `preset` + 三动作 + `disabled` + `extras`）、被拒与离线的两种状态、别处改动实时采纳且不冲掉未保存草稿、`loading → ready` 的过渡与“先保存后补写”；
 - 唯一保留的兼容读取：`:config` 缺失 + 旧键存在时推导出整份文档、立刻回写新键、不写 Host；`:config` 存在或损坏时的行为；旧键不再被写入；
 - Host 半件：`Config` 六个字段都是 volatile、嵌套 volatile 的默认值、1.5 四字段文档照常解析、枚举与类型校验拒绝非法动作/非数组 extras/非布尔开关、`settings.configure({auto:false})` 绑定到本插件实例、拿不到 schema 工具时 `Config` 退化为 `undefined` 且模块照常加载；
-- 侧边对话联动：没有 `dsh-better-sidebar` 时的说明文案、只读显示它的发送键（开关关闭时也跟随变化）、打开开关后按投影写入、写入被拒、我们自己的映射/预设变更触发的重新投影、写入进行中的旧快照不被误判为用户改动、用户手动改动导致自动关闭、`"on"` 状态重启后重新投影、命名空间按 schema 形状识别；
+- 侧边对话联动：没有 `dsh-better-sidebar` 时的说明文案、只读显示它的发送键（开关关闭时也跟随变化）、打开开关后按投影写入、写入被拒、我们自己的映射/预设变更触发的重新投影、写入进行中的旧快照不被误判为用户改动、用户手动改动导致自动关闭、`"on"` 状态重启后重新投影、命名空间按 schema 形状识别、按 `dsh-better-sidebar` 版本停用 0.34+ 已移除的旧联动（不显示开关、不写入、关闭跟随）且旧版 0.33 仍可用；
 - 中英文案键齐全且「换行」文案统一。
 
 ## 许可证
