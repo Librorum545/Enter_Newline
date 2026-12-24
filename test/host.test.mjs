@@ -30,8 +30,8 @@ assert.equal(typeof mod.apply, 'function', 'the Host half still exports apply()'
 const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8'))
 assert.equal(
   pkg.engines.dsh,
-  '>=0.2.2-rc.5 <0.4.0-0',
-  '0.2.x stays supported and 0.3.x prereleases (0.3.0-rc.3) are accepted',
+  '>=0.2.2-rc.5 <0.5.0-0',
+  '0.2.x/0.3.x stay supported and 0.4.x prereleases (0.4.0-alpha.1) are accepted',
 )
 
 if (mod.Config === undefined) {

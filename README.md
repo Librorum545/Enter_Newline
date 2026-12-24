@@ -37,7 +37,7 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
 
 桌面端的 profile 由应用自己的插件管理器管理：在 **设置 → 插件** 的安装入口填入 `dsh-enter-newline`。首次安装（新增了一条 Host 插件行）需要重启桌面端；只是更新本仓库的 `client.js` 时不用——DSH 0.2.x 与 0.3.x 的 client-hmr 会热加载（见「热加载」一节）。
 
-要求 DSH `>=0.2.2-rc.5 <0.4.0-0`：同时支持 0.2.x 与 0.3.x，见 `package.json` 的 `engines.dsh`。
+要求 DSH `>=0.2.2-rc.5 <0.5.0-0`：同时支持 0.2.x、0.3.x 与 0.4.x（含 0.4.x 预发布版，如 `0.4.0-alpha.1`），见 `package.json` 的 `engines.dsh`。
 
 DSH 0.3.0-rc.3 本身要求 Node `^24.22.3 || >=26.13.1`，但插件不依赖新的 Node API，`engines.node` 仍保留 `>=20`。
 
