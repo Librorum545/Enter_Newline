@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
     /** The highlight reaches the DOM only through this attribute. */
     const HIGHLIGHT_ATTR = 'aria-activedescendant'
     /** Package version exposed by the diagnostics API (`npm test` keeps it honest). */
-    const VERSION = '1.6.2'
+    const VERSION = '1.7.0'
     /** Mirrors DSH's own `composingUntil = Date.now() + 10`, with a 2ms margin. */
     const COMPOSITION_GRACE_MS = 12
     /** Replayed events, so the capture listener ignores its own dispatches. */
@@ -522,6 +522,9 @@ window.__ModuleLoader__.load({
       // The side card's mode is a projection of the Enter row: re-project on change.
       reconcileSideChat()
       scheduleHostWrite()
+      // The official shortcut reference reads the same saved document: its
+      // read-only summary and jump row follow every save / import / preset flip.
+      configureShortcutSurface()
       return liveConfig()
     }
 
@@ -717,6 +720,8 @@ window.__ModuleLoader__.load({
           listener()
         } catch { /* one page must not break the sync */ }
       }
+      // Host adoption, write settlement and service teardown all end here.
+      configureShortcutSurface()
     }
 
     /** @returns whether the follow switch was persisted on. */
@@ -1647,7 +1652,1128 @@ window.__ModuleLoader__.load({
         session.reject(conflict)
         return
       }
+      // After the plugin's own rules, a newly recorded chord must not steal a
+      // native DSH editable command or fixed key either. Stored legacy extras
+      // are not re-validated here; only the keydown being recorded is checked.
+      const dshConflict = dshShortcutConflict(event, chord)
+      if (dshConflict !== null) {
+        session.reject(dshConflict)
+        return
+      }
       session.accept(chord, chordWarning(chord))
+    }
+
+    // --- official shortcut reference ---------------------------------------
+
+    /*
+     * 1.7 puts this plugin's live configuration inside DSH's own shortcut
+     * reference (Ctrl/Cmd+/):
+     *
+     * - ONE editable command, `zz-enter-newline.open-settings`, labelled
+     *   “点击跳转到插件设置页”. It has no default key and does not carry any
+     *   mapping. The official reference sorts it below unrelated commands
+     *   such as NodeJS diagnostics and toggle read/unread, still inside the
+     *   application group above “消息输入”. Clicking that row is intercepted
+     *   in the capture phase before the official ShortcutEditor opens; instead
+     *   it closes the reference, opens Settings and selects this plugin's
+     *   “Enter 换行” section there. Only that one row is intercepted.
+     * - A read-only summary injected immediately above the row. It is not a
+     *   second command and has no buttons: it paints the SAVED document in the
+     *   official read-only shortcut row template (action label on the left,
+     *   keycap combinations on the right). Keys that perform the same action
+     *   share one row; each alternative combination stays on its own line, so
+     *   several keys never read as one chord. Disabled originals get their own
+     *   read-only status lines. When the official search box has content the
+     *   summary is hidden; clearing it brings it back.
+     * - Both live only while this plugin is active in the plugin preset. The
+     *   default (native) preset unregisters the command, removes the summary
+     *   and stops observing until it is switched back.
+     *
+     * Official DOM is located by semantics and structure (dialog markers,
+     * aria-label, role="search", nav buttons), never by generated CSS-module
+     * hashes. Missing anchors fail quietly: the main key remap, Settings page
+     * and composer anchor diagnostics are never involved in this surface.
+     */
+
+    /**
+     * The single editable command this plugin contributes to DSH.
+     *
+     * The official reference lists core actions first and then sorts every
+     * other editable command by its plain id. A leading “zz-” keeps this jump
+     * below unrelated commands such as `inspector.toggle` (NodeJS diagnostics)
+     * and `session.toggleRead` (toggle read/unread), instead of cutting in
+     * above them merely because the package namespace starts with “c”.
+     */
+    const JUMP_COMMAND_ID = 'zz-enter-newline.open-settings'
+    /** Prefix reserved for this plugin's official shortcut commands. */
+    const JUMP_COMMAND_PREFIX = 'zz-enter-newline'
+    /** Official shortcut reference dialog marker. */
+    const SHORTCUT_DIALOG_SELECTOR = '[role="dialog"][data-shortcut-modal="shortcuts"]'
+    /** Present while the official inline shortcut editor owns a row. */
+    const SHORTCUT_EDIT_SELECTOR = '[data-shortcut-modal="shortcut-edit"]'
+    /** Official settings panel dialog marker. */
+    const SETTINGS_DIALOG_SELECTOR = '[data-shortcut-modal="settings"]'
+    /** Idempotence marker for the read-only summary. */
+    const SUMMARY_ATTR = 'data-dsh-enter-newline-summary'
+    /** Marker for the visually hidden aria-live fallback message. */
+    const SHORTCUT_LIVE_ATTR = 'data-dsh-enter-newline-live'
+    /** How long the settings panel / its navigation may take to appear. */
+    const SETTINGS_NAV_TIMEOUT_MS = 500
+    /** Official settings trigger labels (the eight locales DSH ships). */
+    const SETTINGS_TRIGGER_LABELS = new Set([
+      '设置', 'Settings', '設定', 'Configuración', 'Paramètres', 'Einstellungen', 'Настройки', 'Configurações',
+    ])
+
+    /** Bound translator of this plugin's namespace, assigned by apply(). */
+    let shortcutT = null
+    /** The optional official shortcuts service, when DSH provides one. */
+    let shortcutsService = null
+    /** Disposer of the one jump command (null while not registered). */
+    let jumpCommandDispose = null
+    /** Whether this plugin contributed its jump command to DSH. */
+    let jumpCommandRegistered = false
+    /** Whether the summary observer is installed (plugin preset only). */
+    let shortcutSurfaceActive = false
+    /** The single MutationObserver watching for the official dialog. */
+    let shortcutObserver = null
+    /** Whether the capture click guard is installed on document. */
+    let shortcutClickGuardOn = false
+    /** The tracked read-only summary section (attached or kept for reuse). */
+    let shortcutSummaryNode = null
+    /** Signature of the currently painted summary text. */
+    let shortcutSummarySignature = null
+    /** Visually hidden live region used by the navigation failure fallback. */
+    let shortcutLiveNode = null
+    /** Cancels an in-flight close → open Settings → select section trip. */
+    let shortcutNavigationStop = null
+    /** Failure messages already emitted through console.debug. */
+    const shortcutDebugged = new Set()
+
+    /** Emit one debug line per failure kind; never throw from diagnostics. */
+    function debugShortcutOnce(reason, error) {
+      if (shortcutDebugged.has(reason)) return
+      shortcutDebugged.add(reason)
+      try {
+        console.debug(LOG, 'shortcut reference:', reason, error === undefined ? '' : error)
+      } catch { /* console.debug is optional */ }
+    }
+
+    /** @returns whether the document can host DOM summaries and observers. */
+    function shortcutDomReady() {
+      return typeof document !== 'undefined' && document !== null
+        && typeof document.createElement === 'function'
+        && typeof document.querySelector === 'function'
+        && typeof document.querySelectorAll === 'function'
+        && document.body !== null && document.body !== undefined
+    }
+
+    /** @returns the official shortcut reference dialog, or null. */
+    function findShortcutDialog() {
+      if (!shortcutDomReady()) return null
+      try {
+        return document.querySelector(SHORTCUT_DIALOG_SELECTOR)
+      } catch {
+        return null
+      }
+    }
+
+    /** Collapse DOM whitespace for semantic label comparisons. */
+    function normalizeRowText(value) {
+      return String(value ?? '').replace(/\s+/g, ' ').trim()
+    }
+
+    /**
+     * Split one displayed chord into the keycap tokens the official
+     * ShortcutKeys primitive expects: `Alt+Enter` → `['Alt', '+', 'Enter']`.
+     * The original Ctrl/Cmd+Enter row keeps its documented dual-primary label.
+     */
+    function shortcutKeyTokens(text) {
+      const parts = String(text ?? '').split('+').map(part => part.trim()).filter(part => part !== '')
+      const tokens = []
+      for (const part of parts) {
+        if (tokens.length > 0) tokens.push('+')
+        tokens.push(part)
+      }
+      return tokens
+    }
+
+    /**
+     * The read-only rows a reader sees in the official shortcut reference.
+     *
+     * Rows are grouped by ACTION, exactly like the official read-only rows:
+     * the function name is on the left and its key combinations on the right.
+     * Every enabled original key and every recorded chord that performs the
+     * same action lands in that action's `keys` list, in the Settings page's
+     * order (gestures in display order, each original before its extras).
+     * Several keys for one action are separate alternative combinations, not a
+     * single chord. A disabled original does not appear as an active key; it
+     * gets its own explicit status row instead, while its recorded chords
+     * still remain active under the row's action. Only saved/live state is
+     * read, never a Settings draft.
+     * @param translate - optional translator; defaults to this plugin's bound t.
+     * @returns `{ title, rows: [{ action, label, keys: [{ gesture, kind, tokens }] }], disabled: [{ gesture, label, text }] }`.
+     */
+    function shortcutSummaryModel(translate) {
+      const t = typeof translate === 'function' ? translate : (shortcutT ?? (key => key))
+      const byAction = new Map(ACTIONS.map(action => [action, []]))
+      const disabledRows = []
+      for (const gesture of GESTURES) {
+        const action = bindings[gesture.id]
+        const bucket = byAction.get(action)
+        if (bucket === undefined) continue
+        if (disabled[gesture.id]) {
+          disabledRows.push({ gesture: gesture.id, label: gesture.keyCap, text: t('shortcuts.disabled') })
+        } else {
+          bucket.push({ gesture: gesture.id, kind: 'original', tokens: shortcutKeyTokens(gesture.keyCap) })
+        }
+        for (const chord of extras[gesture.id]) {
+          const tokens = shortcutKeyTokens(formatChord(chord))
+          if (tokens.length > 0) bucket.push({ gesture: gesture.id, kind: 'extra', chord, tokens })
+        }
+      }
+      const rows = []
+      for (const action of ACTIONS) {
+        const keys = byAction.get(action)
+        if (keys.length === 0) continue
+        rows.push({ action, label: t(`action.${action}`), keys })
+      }
+      return { title: t('shortcuts.title'), rows, disabled: disabledRows }
+    }
+
+    /**
+     * Locate and snapshot the official fixed (read-only) row structure inside
+     * the live dialog. Cloning this prototype gives the summary the exact
+     * theme classes of the running DSH build (row, commandLabel, binding,
+     * ShortcutKeys, fixedKeyBadge, key and separator) without hardcoding any
+     * generated CSS-module hash. A row that has a `+` separator is preferred.
+     */
+    function readonlyShortcutTemplate(dialog) {
+      let rows
+      try {
+        rows = Array.from(dialog.querySelectorAll('li'))
+      } catch {
+        return null
+      }
+      const hasToken = (element, suffix) => {
+        const cls = typeof element?.className === 'string' ? element.className : ''
+        return cls.split(/\s+/).some(token => token === suffix || token.endsWith(`_${suffix}`) || token.endsWith(`-${suffix}`))
+      }
+      let fallback = null
+      for (const row of rows) {
+        try {
+          if (typeof row.closest === 'function' && row.closest(`[${SUMMARY_ATTR}]`) !== null) continue
+          // Editable rows carry the absolute rowButton; the inline editor
+          // carries buttons too. Official read-only rows carry none.
+          if (row.querySelector('button') !== null) continue
+          const children = Array.from(row.children ?? [])
+          const label = children.find(child => hasToken(child, 'commandLabel'))
+          const binding = children.find(child => hasToken(child, 'binding'))
+          if (label === undefined || binding === undefined) continue
+          const keyContainer = Array.from(binding.children ?? [])
+            .find(child => typeof child.querySelectorAll === 'function' && child.querySelectorAll('kbd').length > 0)
+          if (keyContainer === undefined) continue
+          const kbds = Array.from(keyContainer.querySelectorAll('kbd'))
+          const keyEl = kbds.find(kbd => !hasToken(kbd, 'separator')) ?? kbds[0]
+          const separatorEl = kbds.find(kbd => hasToken(kbd, 'separator')) ?? null
+          if (keyEl === undefined) continue
+          const template = { row, label, binding, keyContainer, keyEl, separatorEl }
+          if (fallback === null) fallback = template
+          if (separatorEl !== null && kbds.length >= 2) return template
+        } catch { /* malformed rows are skipped, the next fixed row is tried */ }
+      }
+      return fallback
+    }
+
+    /**
+     * Build one read-only row using the cloned official fixed-row template.
+     * `keyGroups` is an array of token arrays, one per alternative shortcut;
+     * they stack on the right so two alternatives can never be mistaken for a
+     * single multi-key chord. `statusText` builds an explicit status row
+     * instead (used for a disabled original key). A template-less synthetic
+     * DOM still gets an equivalent inline-styled read-only row.
+     */
+    function buildShortcutSummaryRow(labelText, keyGroups, statusText, template) {
+      const doc = document
+      let row
+      let labelEl
+      let bindingEl
+      if (template !== null) {
+        row = template.row.cloneNode(false)
+        row.removeAttribute('data-fixed')
+        row.removeAttribute('data-command')
+        labelEl = template.label.cloneNode(false)
+        bindingEl = template.binding.cloneNode(false)
+      } else {
+        row = doc.createElement('li')
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;box-sizing:border-box;min-height:42px;padding:8px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:18px;'
+        labelEl = doc.createElement('span')
+        labelEl.style.cssText = 'position:relative;pointer-events:none;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'
+        bindingEl = doc.createElement('span')
+        bindingEl.style.cssText = 'position:relative;pointer-events:none;'
+      }
+      labelEl.textContent = labelText
+      bindingEl.style.display = 'flex'
+      bindingEl.style.flexDirection = 'column'
+      bindingEl.style.alignItems = 'flex-end'
+      bindingEl.style.gap = '2px'
+      bindingEl.style.flexShrink = '1'
+      bindingEl.style.minWidth = '0'
+      bindingEl.style.maxWidth = '70%'
+      row.appendChild(labelEl)
+      row.appendChild(bindingEl)
+      if (statusText !== null) {
+        let status
+        if (template !== null) {
+          status = template.keyContainer.cloneNode(false)
+          while (status.firstChild !== null) status.removeChild(status.firstChild)
+        } else {
+          status = doc.createElement('span')
+          status.style.cssText = 'color:var(--dsw-alias-label-tertiary);white-space:nowrap;font-size:12px;line-height:16px;'
+        }
+        status.textContent = statusText
+        bindingEl.appendChild(status)
+        return row
+      }
+      for (const tokens of keyGroups) {
+        let group
+        if (template !== null) {
+          group = template.keyContainer.cloneNode(false)
+          while (group.firstChild !== null) group.removeChild(group.firstChild)
+        } else {
+          group = doc.createElement('span')
+          group.style.cssText = 'color:var(--dsw-alias-label-tertiary);white-space:nowrap;flex:none;align-items:center;gap:3px;font-size:12px;line-height:16px;display:inline-flex;'
+        }
+        group.setAttribute('data-dsh-enter-newline-keys', '')
+        for (const token of tokens) {
+          let kbd
+          if (template !== null) {
+            const prototype = token === '+' ? (template.separatorEl ?? template.keyEl) : template.keyEl
+            kbd = prototype.cloneNode(false)
+          } else {
+            kbd = doc.createElement('kbd')
+            kbd.style.cssText = 'box-sizing:border-box;font:inherit;display:inline-flex;'
+          }
+          kbd.textContent = token
+          group.appendChild(kbd)
+        }
+        bindingEl.appendChild(group)
+      }
+      return row
+    }
+
+    /**
+     * Create or refresh the read-only summary element using DSH's own fixed
+     * shortcut row markup. Only textContent is used for copy; there are no
+     * buttons, links or tab stops inside.
+     * @param t - this plugin's bound translator.
+     * @param dialog - the live official shortcut reference.
+     * @returns the summary section.
+     */
+    function renderShortcutSummary(t, dialog) {
+      const model = shortcutSummaryModel(t)
+      const signature = JSON.stringify(model)
+      if (shortcutSummaryNode !== null && shortcutSummarySignature === signature) return shortcutSummaryNode
+      let section = shortcutSummaryNode
+      if (section === null) {
+        section = document.createElement('section')
+        section.setAttribute(SUMMARY_ATTR, '')
+        section.style.cssText = 'margin:10px 0 0;padding:0;'
+      } else {
+        while (section.firstChild !== null) section.removeChild(section.firstChild)
+      }
+      const heading = document.createElement('h3')
+      heading.textContent = model.title
+      heading.style.cssText = 'margin:18px 8px 4px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px;font-weight:400;'
+      const list = document.createElement('ul')
+      list.style.cssText = 'margin:0;padding:0;list-style:none;display:flex;flex-direction:column;'
+      const template = readonlyShortcutTemplate(dialog)
+      for (const row of model.rows) {
+        const line = buildShortcutSummaryRow(row.label, row.keys.map(key => key.tokens), null, template)
+        line.setAttribute('data-dsh-enter-newline-action', row.action)
+        list.appendChild(line)
+      }
+      for (const row of model.disabled) {
+        const line = buildShortcutSummaryRow(row.label, null, row.text, template)
+        line.setAttribute('data-dsh-enter-newline-disabled', row.gesture)
+        list.appendChild(line)
+      }
+      section.appendChild(heading)
+      section.appendChild(list)
+      shortcutSummaryNode = section
+      shortcutSummarySignature = signature
+      return section
+    }
+
+    /** Show or hide the summary without losing its place for a clear/reset. */
+    function setShortcutSummaryHidden(node, hidden) {
+      if (hidden) {
+        if (!node.hasAttribute('hidden')) node.setAttribute('hidden', '')
+        if (node.style.display !== 'none') node.style.display = 'none'
+      } else {
+        if (node.hasAttribute('hidden')) node.removeAttribute('hidden')
+        if (node.style.display === 'none') node.style.display = ''
+      }
+    }
+
+    /** Remove the tracked summary node (modal closed or plugin disabled). */
+    function detachShortcutSummary() {
+      if (shortcutSummaryNode !== null) {
+        try {
+          if (shortcutSummaryNode.parentNode !== null) shortcutSummaryNode.parentNode.removeChild(shortcutSummaryNode)
+        } catch { /* already removed by React */ }
+      }
+      shortcutSummaryNode = null
+      shortcutSummarySignature = null
+    }
+
+    /** @returns the official search box's current raw content. */
+    function shortcutSearchValue(dialog) {
+      try {
+        const field = dialog.querySelector('[role="search"] input')
+          ?? dialog.querySelector('input[type="search"]')
+        return field !== null && field !== undefined && typeof field.value === 'string' ? field.value : ''
+      } catch {
+        return ''
+      }
+    }
+
+    /** Read the visible command label in one official reference row. */
+    function rowCommandLabel(row) {
+      let children = []
+      try {
+        children = Array.from(row.children ?? [])
+      } catch {
+        children = []
+      }
+      const labelled = children.find(child => {
+        const cls = typeof child.className === 'string' ? child.className : ''
+        return cls.split(/\s+/).some(token => /(?:^|[_-])commandLabel$/.test(token))
+      })
+      if (labelled !== undefined) return normalizeRowText(labelled.textContent)
+      const first = children.find(child => String(child.tagName ?? '').toUpperCase() !== 'BUTTON')
+      return first === undefined ? '' : normalizeRowText(first.textContent)
+    }
+
+    /**
+     * The catalog row of our own jump command, confirmed by exact id and a
+     * unique label. Any missing/ambiguous data returns null so clicks stay with
+     * the official editor instead of being guessed.
+     */
+    function ownJumpCatalogRow() {
+      if (!jumpCommandRegistered || shortcutsService === null) return null
+      let catalog
+      try {
+        catalog = shortcutsService.catalog.getSnapshot()
+      } catch {
+        return null
+      }
+      if (!Array.isArray(catalog)) return null
+      const own = catalog.find(row => row !== null && typeof row === 'object' && row.id === JUMP_COMMAND_ID)
+      if (own === undefined || typeof own.id !== 'string' || !own.id.startsWith(JUMP_COMMAND_PREFIX)
+        || typeof own.label !== 'string' || own.label === '') return null
+      // Two commands with the same visible label cannot be told apart from DOM
+      // text alone: refusing to guess keeps the other plugin's row untouched.
+      if (catalog.some(row => row !== null && typeof row === 'object' && row.id !== own.id && row.label === own.label)) return null
+      return own
+    }
+
+    /** Locate our jump row inside the official reference by label + button. */
+    function findOwnJumpRow(dialog, own) {
+      if (own === null) return null
+      let rows
+      try {
+        rows = Array.from(dialog.querySelectorAll('li'))
+      } catch {
+        return null
+      }
+      let found = null
+      for (const row of rows) {
+        try {
+          if (typeof row.closest === 'function' && row.closest(`[${SUMMARY_ATTR}]`) !== null) continue
+          const buttons = Array.from(row.querySelectorAll('button'))
+          const ownButton = buttons.some(button => {
+            const aria = button.getAttribute('aria-label')
+            return typeof aria === 'string' && aria.includes(own.label)
+          })
+          if (!ownButton || rowCommandLabel(row) !== normalizeRowText(own.label)) continue
+          if (found !== null && found !== row) return null
+          found = row
+        } catch { /* a changing React row is reconsidered next mutation */ }
+      }
+      return found
+    }
+
+    /**
+     * Fallback anchor for a failed registration / unavailable catalog: the
+     * official “message input” section, i.e. the first named group after the
+     * application list. It is located structurally, without CSS hashes.
+     */
+    function findInputSection(dialog) {
+      let sections
+      try {
+        sections = Array.from(dialog.querySelectorAll('section'))
+      } catch {
+        return null
+      }
+      const top = sections.filter(section => {
+        try {
+          if (typeof section.closest === 'function' && section.closest(`[${SUMMARY_ATTR}]`) !== null) return false
+          let parent = section.parentElement
+          while (parent !== null && parent !== dialog) {
+            if (String(parent.tagName ?? '').toUpperCase() === 'SECTION') return false
+            parent = parent.parentElement
+          }
+          return parent === dialog
+        } catch {
+          return false
+        }
+      })
+      const named = top.find(section => {
+        const label = normalizeRowText(section.getAttribute('aria-label'))
+        return /^(消息输入|Message input)$/i.test(label)
+      })
+      if (named !== undefined) return named
+      const withHeading = top.find(section => {
+        try {
+          return Array.from(section.children).some(child => String(child.tagName ?? '').toUpperCase() === 'H3')
+            || section.querySelector('h3') !== null
+        } catch {
+          return false
+        }
+      })
+      if (withHeading !== undefined) return withHeading
+      // The official order starts with the application group; the next
+      // top-level section is the fixed “input” group even if headings differ.
+      if (top.length >= 2) return top[1]
+      return null
+    }
+
+    /**
+     * Reconcile the injected summary with the current official dialog and the
+     * live saved configuration. Safe to call from mutations, input and state
+     * changes: no DOM write is made when nothing changed.
+     */
+    function refreshShortcutSurface() {
+      if (!shortcutSurfaceActive || preset !== 'plugin' || shortcutT === null) return
+      if (!shortcutDomReady()) return
+      try {
+        // Never leave duplicates, including a node React removed or recreated.
+        const all = Array.from(document.querySelectorAll(`[${SUMMARY_ATTR}]`))
+        for (const node of all) {
+          if (node !== shortcutSummaryNode) {
+            try { node.parentNode?.removeChild(node) } catch { /* already gone */ }
+          }
+        }
+        if (shortcutSummaryNode !== null && shortcutSummaryNode.isConnected === false) {
+          shortcutSummaryNode = null
+          shortcutSummarySignature = null
+        }
+        const dialog = findShortcutDialog()
+        if (dialog === null) {
+          detachShortcutSummary()
+          return
+        }
+        const searching = shortcutSearchValue(dialog) !== ''
+        if (searching) {
+          if (shortcutSummaryNode !== null) {
+            if (typeof dialog.contains === 'function' && !dialog.contains(shortcutSummaryNode)) {
+              detachShortcutSummary()
+              return
+            }
+            setShortcutSummaryHidden(shortcutSummaryNode, true)
+          }
+          return
+        }
+        const own = ownJumpCatalogRow()
+        let anchor = findOwnJumpRow(dialog, own)
+        if (anchor === null) anchor = findInputSection(dialog)
+        if (anchor === null) {
+          detachShortcutSummary()
+          debugShortcutOnce('summary anchor missing')
+          return
+        }
+        const node = renderShortcutSummary(shortcutT, dialog)
+        setShortcutSummaryHidden(node, false)
+        const parent = anchor.parentNode
+        if (parent === null) return
+        if (node.parentNode !== parent || node.nextSibling !== anchor) parent.insertBefore(node, anchor)
+        shortcutSummaryNode = node
+      } catch (error) {
+        debugShortcutOnce('summary refresh failed', error)
+      }
+    }
+
+    /**
+     * Conflict between a candidate keydown being recorded and an official DSH
+     * command. Candidate matching uses the physical event.code and the actual
+     * modifier flags; official normalized bindings use control/alt/shift/meta
+     * (with `primary` expanded by platform for older/raw snapshots).
+     * @returns `{ key, params }` for the recorder's rejection, or null.
+     */
+    function dshShortcutConflict(event, chord) {
+      const service = shortcutsService
+      if (service === null || service === undefined) return null
+      const platform = service.platform
+      if (platform !== 'macos' && platform !== 'windows' && platform !== 'linux') return null
+      const code = typeof event.code === 'string' ? event.code : ''
+      if (code === '') return null
+      try {
+        if (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) return null
+      } catch { /* a synthetic event without modifier state keeps checking */ }
+      const actual = { control: event.ctrlKey === true, alt: event.altKey === true, shift: event.shiftKey === true, meta: event.metaKey === true }
+      const matches = binding => {
+        if (binding === null || typeof binding !== 'object' || typeof binding.code !== 'string') return false
+        if (!Array.isArray(binding.modifiers)) return false
+        const modifiers = new Set()
+        for (const modifier of binding.modifiers) {
+          if (modifier === 'primary') modifiers.add(platform === 'macos' ? 'meta' : 'control')
+          else if (modifier === 'control' || modifier === 'alt' || modifier === 'shift' || modifier === 'meta') modifiers.add(modifier)
+          else return null
+        }
+        if (modifiers === null) return false
+        for (const modifier of ['control', 'alt', 'shift', 'meta']) {
+          if (actual[modifier] !== modifiers.has(modifier)) return false
+        }
+        return binding.code === code || binding.secondCode === code
+      }
+      const hits = []
+      const seen = new Set()
+      const remember = row => {
+        if (row === null || typeof row !== 'object') return
+        const id = typeof row.id === 'string' ? row.id : ''
+        const label = typeof row.label === 'string' && row.label.trim() !== '' ? row.label.trim() : id
+        if (label === '') return
+        const key = id !== '' ? `id:${id}` : `label:${label}`
+        if (seen.has(key)) return
+        seen.add(key)
+        hits.push(label)
+      }
+      let catalog = []
+      let fixed = []
+      try {
+        const snapshot = service.catalog?.getSnapshot?.()
+        if (Array.isArray(snapshot)) catalog = snapshot
+      } catch { /* fall through to fixedCatalog / old validation */ }
+      try {
+        const snapshot = service.fixedCatalog?.getSnapshot?.()
+        if (Array.isArray(snapshot)) fixed = snapshot
+      } catch { /* fixed rows unavailable */ }
+      for (const row of catalog) {
+        if (row === null || typeof row !== 'object' || row.binding === null || row.binding === undefined) continue
+        let hit = false
+        try { hit = matches(row.binding) === true } catch { hit = false }
+        if (hit) remember(row)
+      }
+      for (const row of fixed) {
+        if (row === null || typeof row !== 'object' || !Array.isArray(row.bindings)) continue
+        let hit = false
+        try { hit = row.bindings.some(binding => matches(binding) === true) } catch { hit = false }
+        if (hit) remember(row)
+      }
+      if (hits.length === 0) return null
+      return { key: 'error.dshConflict', params: { chord: formatChord(chord), label: hits.join(', ') } }
+    }
+
+    /** Register the one editable jump command; retryable and failure-safe. */
+    function registerJumpCommand() {
+      if (shortcutsService === null || jumpCommandRegistered || preset !== 'plugin') return
+      if (typeof shortcutsService.register !== 'function') return
+      try {
+        const label = () => ((shortcutT === null ? '点击跳转到插件设置页' : shortcutT('shortcuts.jump')))
+        const dispose = shortcutsService.register({
+          id: JUMP_COMMAND_ID,
+          label,
+          aliases: ['enter-newline', 'enter newline settings', '换行设置'],
+          defaults: {},
+          regions: ['page', 'editable', 'terminal'],
+          modals: ['settings', 'shortcuts', 'shortcut-edit', 'other'],
+          // The jump is a click affordance. Even if someone forces a binding
+          // through the official editor, the command never pretends to be a
+          // newline / steer / queue mapping.
+          resolve: () => ({ status: 'pass' }),
+        })
+        jumpCommandRegistered = true
+        jumpCommandDispose = typeof dispose === 'function' ? dispose : () => {}
+      } catch (error) {
+        jumpCommandRegistered = false
+        jumpCommandDispose = null
+        debugShortcutOnce('jump command registration failed', error)
+      }
+    }
+
+    /** Tear down the click guard before the jump command (or service) goes. */
+    function removeJumpCommand() {
+      if (shortcutClickGuardOn && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('click', onShortcutSurfaceClick, true)
+      }
+      shortcutClickGuardOn = false
+      const dispose = jumpCommandDispose
+      jumpCommandDispose = null
+      jumpCommandRegistered = false
+      if (dispose !== null) {
+        try { dispose() } catch (error) { debugShortcutOnce('jump command disposal failed', error) }
+      }
+    }
+
+    /** Install the document capture interceptor only for the registered row. */
+    function syncShortcutClickGuard() {
+      const wanted = shortcutSurfaceActive && preset === 'plugin' && jumpCommandRegistered
+        && typeof document.addEventListener === 'function'
+      if (wanted === shortcutClickGuardOn) return
+      if (wanted) document.addEventListener('click', onShortcutSurfaceClick, true)
+      else if (typeof document.removeEventListener === 'function') document.removeEventListener('click', onShortcutSurfaceClick, true)
+      shortcutClickGuardOn = wanted
+    }
+
+    /** Enable summary observation and (when possible) the jump command. */
+    function enableShortcutSurface() {
+      if (shortcutT === null || preset !== 'plugin') return
+      registerJumpCommand()
+      if (!shortcutSurfaceActive) {
+        if (!shortcutDomReady() || typeof document.addEventListener !== 'function'
+          || typeof window === 'undefined' || typeof window.MutationObserver !== 'function') {
+          syncShortcutClickGuard()
+          return
+        }
+        shortcutObserver = new window.MutationObserver(() => { refreshShortcutSurface() })
+        shortcutObserver.observe(document.body, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['aria-label', 'class', 'hidden', 'aria-current', 'data-shortcut-modal'],
+        })
+        document.addEventListener('input', onShortcutSurfaceInput, true)
+        document.addEventListener('search', onShortcutSurfaceInput, true)
+        shortcutSurfaceActive = true
+      }
+      syncShortcutClickGuard()
+      refreshShortcutSurface()
+    }
+
+    /** Remove every trace of the shortcut reference surface (hot disable). */
+    function disableShortcutSurface() {
+      cancelShortcutNavigation()
+      if (shortcutObserver !== null) {
+        try { shortcutObserver.disconnect() } catch { /* already disconnected */ }
+        shortcutObserver = null
+      }
+      if (shortcutSurfaceActive && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('input', onShortcutSurfaceInput, true)
+        document.removeEventListener('search', onShortcutSurfaceInput, true)
+      }
+      shortcutSurfaceActive = false
+      removeJumpCommand()
+      detachShortcutSummary()
+      clearShortcutAnnouncement()
+      if (shortcutLiveNode !== null) {
+        try { shortcutLiveNode.parentNode?.removeChild(shortcutLiveNode) } catch { /* already gone */ }
+        shortcutLiveNode = null
+      }
+    }
+
+    /** Make the official surface match the current preset and service state. */
+    function configureShortcutSurface() {
+      if (shortcutT === null) return
+      if (preset !== 'plugin') {
+        disableShortcutSurface()
+        return
+      }
+      enableShortcutSurface()
+    }
+
+    /** Adopt the optional official shortcuts service (or detach it). */
+    function attachShortcutService(service) {
+      if (service === null || service === undefined || service === shortcutsService) return
+      detachShortcutService()
+      shortcutsService = service
+      if (preset === 'plugin') enableShortcutSurface()
+    }
+
+    /** Forget the optional service: unregister + stop intercepting, keep summary. */
+    function detachShortcutService(service) {
+      if (service !== undefined && service !== shortcutsService) return
+      shortcutsService = null
+      removeJumpCommand()
+      cancelShortcutNavigation()
+      if (shortcutT !== null) configureShortcutSurface()
+    }
+
+    /** Input/search updates do not all mutate attributes, so listen directly. */
+    function onShortcutSurfaceInput(event) {
+      if (!shortcutSurfaceActive) return
+      const dialog = findShortcutDialog()
+      if (dialog === null) return
+      const target = event?.target
+      if (target !== null && target !== undefined && typeof target.closest === 'function'
+        && target.closest(SHORTCUT_DIALOG_SELECTOR) !== dialog) return
+      refreshShortcutSurface()
+    }
+
+    /**
+     * Capture-phase click guard. It decides ownership before the official
+     * React handler sees the click, and touches nothing else.
+     */
+    function onShortcutSurfaceClick(event) {
+      if (!shortcutSurfaceActive || !jumpCommandRegistered) return
+      try {
+        // Once the official inline editor is open, its ✓ / clear / cancel and
+        // even its re-target row clicks stay entirely official.
+        if (document.querySelector(SHORTCUT_EDIT_SELECTOR) !== null) return
+        const dialog = findShortcutDialog()
+        if (dialog === null) return
+        // Official buttons such as the search clear control update controlled
+        // values in React handlers after this capture pass. Reconcile once
+        // more after dispatch, so a clear that causes no list mutation still
+        // brings the hidden summary back.
+        queueMicrotask(() => { if (shortcutSurfaceActive) refreshShortcutSurface() })
+        const target = event?.target
+        if (target === null || target === undefined) return
+        let button = typeof target.closest === 'function' ? target.closest('button') : null
+        if (button === null && String(target.tagName ?? '').toUpperCase() === 'BUTTON') button = target
+        if (button === null || typeof dialog.contains !== 'function' || !dialog.contains(button)) return
+        const row = typeof button.closest === 'function' ? button.closest('li') : null
+        if (row === null || !dialog.contains(row)) return
+        if (typeof row.closest === 'function' && row.closest(`[${SUMMARY_ATTR}]`) !== null) return
+        const aria = typeof button.getAttribute === 'function' ? button.getAttribute('aria-label') : null
+        if (typeof aria !== 'string' || aria === '') return
+        const own = ownJumpCatalogRow()
+        if (own === null) return
+        if (!aria.includes(own.label)) return
+        if (rowCommandLabel(row) !== normalizeRowText(own.label)) return
+        // This is exactly our jump row: stop the official setTarget(row) and
+        // take the settings route instead of the shortcut recorder.
+        event.preventDefault()
+        if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation()
+        else if (typeof event.stopPropagation === 'function') event.stopPropagation()
+        openPluginSettingsFromShortcut(dialog)
+      } catch (error) {
+        debugShortcutOnce('click interception failed', error)
+      }
+    }
+
+    /** @returns whether an element currently has a laid-out box. */
+    function shortcutElementVisible(element) {
+      try {
+        if (typeof element.getClientRects === 'function') return element.getClientRects().length > 0
+      } catch { /* treat unknown layout as visible */ }
+      return true
+    }
+
+    /**
+     * Locate the official Settings entry. DSH ships two shapes in the wild:
+     * a direct `aria-haspopup="dialog"` sidebar button, and the account menu
+     * wrapper used by 0.3.0-rc.3, where the sidebar's “更多 / 账号菜单” button
+     * opens a `role="menu"` whose first menuitem is “设置” (plus its shortcut
+     * keycaps). Both are official accessible buttons, not store internals.
+     * @returns `{ kind: 'direct'|'menu', button }`, or null.
+     */
+    function findSettingsLauncher() {
+      let candidates = []
+      try {
+        candidates = Array.from(document.querySelectorAll('button[aria-haspopup="dialog"]'))
+      } catch {
+        candidates = []
+      }
+      let fallback = null
+      for (const button of candidates) {
+        try {
+          if (typeof button.closest === 'function' && button.closest('[data-shortcut-modal]') !== null) continue
+          const label = normalizeRowText(button.getAttribute('aria-label') ?? button.getAttribute('title'))
+          if (!SETTINGS_TRIGGER_LABELS.has(label)) continue
+          if (fallback === null) fallback = { kind: 'direct', button }
+          if (shortcutElementVisible(button)) return { kind: 'direct', button }
+        } catch { /* try the next candidate */ }
+      }
+      if (fallback !== null) return fallback
+      // The official sidebar settings slot: a direct launcher or a menu
+      // wrapper rendered in its place by the account surface.
+      let region = null
+      try { region = document.querySelector('[data-slot="sidebar.settings"]') } catch { region = null }
+      if (region !== null) {
+        let regionButtons = []
+        try { regionButtons = Array.from(region.querySelectorAll('button')) } catch { regionButtons = [] }
+        const menu = regionButtons.find(button => button.getAttribute('aria-haspopup') === 'menu')
+        const direct = regionButtons.find(button => button.getAttribute('aria-haspopup') === 'dialog')
+        if (direct !== undefined && shortcutElementVisible(direct)) return { kind: 'direct', button: direct }
+        if (menu !== undefined && shortcutElementVisible(menu)) return { kind: 'menu', button: menu }
+        if (direct !== undefined) return { kind: 'direct', button: direct }
+        if (menu !== undefined) return { kind: 'menu', button: menu }
+      }
+      // Last resort when the slot marker is absent: the account/apps menu
+      // trigger, identified by its accessible label rather than its class.
+      let menuButtons = []
+      try { menuButtons = Array.from(document.querySelectorAll('button[aria-haspopup="menu"]')) } catch { menuButtons = [] }
+      for (const button of menuButtons) {
+        try {
+          const label = normalizeRowText(button.getAttribute('aria-label'))
+          if (!/^(账号菜单|账户菜单|Account menu|More|更多)$/i.test(label)) continue
+          if (typeof button.closest === 'function' && button.closest('[data-shortcut-modal]') !== null) continue
+          if (shortcutElementVisible(button)) return { kind: 'menu', button }
+        } catch { /* next candidate */ }
+      }
+      return null
+    }
+
+    /**
+     * Inside the open account menu, find its localized Settings item. The
+     * button's text includes the shortcut keycaps after the label.
+     * @returns the `role="menuitem"` button, or null.
+     */
+    function findSettingsMenuItem() {
+      let items = []
+      try { items = Array.from(document.querySelectorAll('[role="menuitem"]')) } catch { return null }
+      for (const item of items) {
+        try {
+          const raw = typeof item.innerText === 'string' && item.innerText !== '' ? item.innerText : item.textContent
+          const texts = [normalizeRowText(raw), normalizeRowText(item.getAttribute('aria-label'))]
+          for (const text of texts) {
+            for (const label of SETTINGS_TRIGGER_LABELS) {
+              // Keycap spans may be separated by whitespace or concatenate
+              // directly ("设置 Ctrl + Alt + ," / "设置Ctrl + Alt + ,").
+              if (text.startsWith(label)) return item
+            }
+          }
+        } catch { /* next item */ }
+      }
+      return null
+    }
+
+    /** Find this plugin's localized section in the official settings rail. */
+    function findSettingsSectionButton(panel, label) {
+      const wanted = normalizeRowText(label)
+      if (wanted === '') return null
+      let nav
+      try {
+        nav = panel.querySelector('nav')
+        if (nav === null) return null
+      } catch {
+        return null
+      }
+      let buttons
+      try {
+        buttons = Array.from(nav.querySelectorAll('button'))
+      } catch {
+        return null
+      }
+      for (const button of buttons) {
+        const text = normalizeRowText(button.textContent)
+        const aria = normalizeRowText(button.getAttribute('aria-label'))
+        if (text === wanted || aria === wanted) return button
+      }
+      return null
+    }
+
+    /** @returns the live visually hidden aria-live region (created on demand). */
+    function shortcutLiveRegion() {
+      if (shortcutLiveNode !== null && shortcutLiveNode.isConnected !== false) return shortcutLiveNode
+      if (!shortcutDomReady()) return null
+      let existing = null
+      try { existing = document.querySelector(`[${SHORTCUT_LIVE_ATTR}]`) } catch { existing = null }
+      if (existing !== null) {
+        shortcutLiveNode = existing
+        return existing
+      }
+      const node = document.createElement('div')
+      node.setAttribute(SHORTCUT_LIVE_ATTR, '')
+      node.setAttribute('role', 'status')
+      node.setAttribute('aria-live', 'polite')
+      node.setAttribute('aria-atomic', 'true')
+      node.style.cssText = 'position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0, 0, 0, 0);white-space:nowrap;border:0;'
+      document.body.appendChild(node)
+      shortcutLiveNode = node
+      return node
+    }
+
+    /** Announce the degraded settings route (settings open, section unknown). */
+    function announceShortcutFallback(sectionLabel) {
+      const node = shortcutLiveRegion()
+      if (node === null) return
+      node.textContent = shortcutT !== null
+        ? shortcutT('shortcuts.fallback', { section: normalizeRowText(sectionLabel) })
+        : `已打开设置，请查看「${normalizeRowText(sectionLabel)}」`
+    }
+
+    /** Empty the live region after a successful navigation. */
+    function clearShortcutAnnouncement() {
+      if (shortcutLiveNode !== null && shortcutLiveNode.textContent !== '') shortcutLiveNode.textContent = ''
+    }
+
+    /** Cancel pending rAF/observer/timeout work of an unfinished navigation. */
+    function cancelShortcutNavigation() {
+      const stop = shortcutNavigationStop
+      shortcutNavigationStop = null
+      if (stop !== null) {
+        try { stop() } catch { /* already cleaned */ }
+      }
+    }
+
+    /**
+     * Close the reference through its own header button, open Settings through
+     * its official trigger (or reuse an already open panel), then click this
+     * plugin's localized nav entry. If that entry never appears: leave the
+     * user on Settings and announce where to look via aria-live. No config or
+     * official shortcut preference is ever written here.
+     */
+    function openPluginSettingsFromShortcut(dialog) {
+      if (shortcutNavigationStop !== null) return
+      let done = false
+      let observer = null
+      let timer = null
+      let poll = null
+      const finish = () => {
+        if (done) return
+        done = true
+        if (observer !== null) {
+          try { observer.disconnect() } catch { /* already disconnected */ }
+          observer = null
+        }
+        if (timer !== null) {
+          try {
+            if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') window.clearTimeout(timer)
+            else clearTimeout(timer)
+          } catch { /* ignore */ }
+          timer = null
+        }
+        if (poll !== null) {
+          try {
+            if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') window.clearInterval(poll)
+            else clearInterval(poll)
+          } catch { /* ignore */ }
+          poll = null
+        }
+        if (shortcutNavigationStop === finish) shortcutNavigationStop = null
+      }
+      shortcutNavigationStop = finish
+
+      let closeButton = null
+      try {
+        const header = dialog.querySelector('header')
+        closeButton = header === null ? null : header.querySelector('button')
+      } catch { closeButton = null }
+      if (closeButton === null) {
+        debugShortcutOnce('official reference close button missing')
+        finish()
+        return
+      }
+      try { closeButton.click() } catch (error) {
+        debugShortcutOnce('official reference close failed', error)
+        finish()
+        return
+      }
+
+      const sectionLabel = shortcutT === null ? 'Enter 换行' : shortcutT('nav')
+      const settingsPanel = () => {
+        try { return document.querySelector(SETTINGS_DIALOG_SELECTOR) } catch { return null }
+      }
+      const tryActivate = () => {
+        const panel = settingsPanel()
+        if (panel === null) return false
+        const navButton = findSettingsSectionButton(panel, sectionLabel)
+        if (navButton === null) return false
+        finish()
+        try {
+          navButton.click()
+          clearShortcutAnnouncement()
+        } catch (error) {
+          debugShortcutOnce('settings section activation failed', error)
+          announceShortcutFallback(sectionLabel)
+        }
+        return true
+      }
+      // Opening Settings may take one step (direct launcher) or two (account
+      // menu → its localized Settings menuitem). Both run through React's
+      // normal click handlers; each step is attempted once.
+      let requested = false
+      let menuPending = false
+      const advance = () => {
+        if (tryActivate()) return true
+        if (settingsPanel() !== null) return false
+        if (!requested) {
+          const existingItem = findSettingsMenuItem()
+          if (existingItem !== null) {
+            requested = true
+            try { existingItem.click() } catch (error) { debugShortcutOnce('settings menu item click failed', error) }
+            return tryActivate()
+          }
+          const launcher = findSettingsLauncher()
+          if (launcher === null) {
+            debugShortcutOnce('settings launcher missing')
+            return false
+          }
+          requested = true
+          menuPending = launcher.kind === 'menu'
+          try { launcher.button.click() } catch (error) {
+            debugShortcutOnce('settings launcher click failed', error)
+            return false
+          }
+          if (!menuPending) return tryActivate()
+        }
+        if (menuPending) {
+          const item = findSettingsMenuItem()
+          if (item !== null) {
+            menuPending = false
+            try { item.click() } catch (error) {
+              debugShortcutOnce('settings menu item click failed', error)
+              return false
+            }
+            return tryActivate()
+          }
+        }
+        return tryActivate()
+      }
+      if (advance()) return
+
+      const check = () => {
+        if (done) return
+        try { advance() } catch (error) { debugShortcutOnce('settings panel check failed', error) }
+      }
+      const onTimeout = () => {
+        if (done) return
+        timer = null
+        try {
+          if (advance()) return
+          if (settingsPanel() !== null) announceShortcutFallback(sectionLabel)
+        } catch (error) {
+          debugShortcutOnce('settings panel timeout failed', error)
+        }
+        finish()
+      }
+      const schedule = (fn, ms) => (typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout(fn, ms) : setTimeout(fn, ms))
+      const Observer = typeof window !== 'undefined' ? window.MutationObserver : undefined
+      if (typeof Observer === 'function' && shortcutDomReady()) {
+        try {
+          observer = new Observer(check)
+          observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['aria-current', 'data-shortcut-modal'],
+          })
+        } catch (error) {
+          debugShortcutOnce('settings panel observer failed', error)
+          observer = null
+        }
+      }
+      if (observer === null) {
+        // Synthetic / observer-less hosts still get the same bounded wait.
+        const tick = () => {
+          if (done) return
+          check()
+        }
+        poll = (typeof window !== 'undefined' && typeof window.setInterval === 'function'
+          ? window.setInterval(tick, 30) : setInterval(tick, 30))
+      }
+      timer = schedule(onTimeout, SETTINGS_NAV_TIMEOUT_MS)
+    }
+
+    /** Full teardown for HMR / plugin disposal. */
+    function teardownShortcutReference() {
+      cancelShortcutNavigation()
+      detachShortcutService()
+      disableShortcutSurface()
+      shortcutT = null
     }
 
     // --- diagnostics --------------------------------------------------------
@@ -1753,6 +2879,11 @@ window.__ModuleLoader__.load({
         'sideChat.rejected': '侧边栏拒绝了这次写入, 它仍保持原值; 下次保存时会重试',
         'sideChat.conflict': '侧边栏里被手动改成了别的模式, 跟随已自动关闭',
         'diagnostics.copy': '复制诊断',
+        'shortcuts.title': '换行设置 (Enter-Newline)',
+        'shortcuts.disabled': '已停用（不换行、不发送）',
+        'shortcuts.fallback': '已打开设置，请查看「{section}」',
+        'shortcuts.hint': '新录制的等价键会同时检查 DSH 官方快捷键; 旧等价键不会自动回溯, 可重新录制以检查',
+        'shortcuts.jump': '点击跳转到插件设置页',
         'storage.volatile': '浏览器存储不可用: 当前设置只在本次会话生效',
         'storage.host': '配置已同步到 Host 设置文档: 同一 profile 的桌面端与浏览器共用这一份',
         'storage.localOnly': '仅本浏览器: Host 设置不可用, 配置保存在这台浏览器的本地存储里',
@@ -1780,6 +2911,7 @@ window.__ModuleLoader__.load({
         'error.printable': '{chord} 没有修饰键, 会吃掉正常输入, 请加上 Ctrl 或 Alt',
         'error.escape': 'Esc 用于取消录制和取消待发送, 不能绑定',
         'error.conflict': '{row} 已经用了这个组合键',
+        'error.dshConflict': '与 DSH 快捷键冲突: {chord} — {label}',
         'error.duplicate': '这个组合键在配置里出现了不止一次',
         'warn.altgr': 'Windows 上 Ctrl+Alt 等于 AltGr, 这个组合在部分键盘布局会打出字符',
         'chord.disable': '停用',
@@ -1822,6 +2954,11 @@ window.__ModuleLoader__.load({
         'sideChat.rejected': 'The side card refused the write and keeps its value; the next save retries.',
         'sideChat.conflict': 'The side card holds another mode you picked there; following was turned off.',
         'diagnostics.copy': 'Copy diagnostics',
+        'shortcuts.title': 'Enter newline settings (Enter-Newline)',
+        'shortcuts.disabled': 'Off (no line break, no send)',
+        'shortcuts.fallback': 'Settings opened; select "{section}".',
+        'shortcuts.hint': 'New extra keys are also checked against official DSH shortcuts; existing extras are not re-checked — record them again to check.',
+        'shortcuts.jump': 'Click to open plugin settings',
         'storage.volatile': 'Browser storage is unavailable; this setting only lasts for this session.',
         'storage.host': 'Synced to the Host settings document: every browser on this profile shares it.',
         'storage.localOnly': 'This browser only: Host settings are unavailable, so the configuration stays in local storage.',
@@ -1849,6 +2986,7 @@ window.__ModuleLoader__.load({
         'error.printable': '{chord} has no modifier and would eat real typing. Add Ctrl or Alt.',
         'error.escape': 'Esc cancels recording and a deferred send, so it cannot be bound.',
         'error.conflict': '{row} already uses this chord.',
+        'error.dshConflict': 'Conflicts with a DSH shortcut: {chord} — {label}',
         'error.duplicate': 'This chord appears more than once in the configuration.',
         'warn.altgr': 'On Windows Ctrl+Alt is AltGr; on some layouts this chord types a character instead.',
         'chord.disable': 'Off',
@@ -2695,6 +3833,9 @@ window.__ModuleLoader__.load({
               ? t(rowError.key, rowError.params)
               : null,
           }))) : null,
+        presetDraft === 'plugin' && shortcutsService !== null
+          ? h('p', { style: STYLE.note }, t('shortcuts.hint'))
+          : null,
         presetDraft === 'plugin' && error !== null
           ? h('p', { style: STYLE.error, role: 'alert' }, t(error.key, error.params))
           : null,
@@ -2821,6 +3962,9 @@ window.__ModuleLoader__.load({
         menuState, isComposerShaped, getStatus,
         findSideChatNamespace, projectSideChatMode, readSideChatMode, sidebarSupportsSideChatSubmit,
         isOriginalChord, liveConfig,
+        JUMP_COMMAND_ID, JUMP_COMMAND_PREFIX, SUMMARY_ATTR, SHORTCUT_LIVE_ATTR,
+        shortcutSummaryModel, dshShortcutConflict, findInputSection,
+        findShortcutDialog, findOwnJumpRow, ownJumpCatalogRow,
       },
       apply(ctx) {
         ctx.effect(() => {
@@ -2892,6 +4036,7 @@ window.__ModuleLoader__.load({
 
         ctx.effect(() => ctx.locale.register(NS, DICT), 'composer-enter-newline: dictionaries')
         const t = ctx.locale.bind(NS)
+        shortcutT = t
 
         // Both the browser console and the Settings page read this object; it
         // is removed again on dispose only if it is still ours.
@@ -2916,6 +4061,31 @@ window.__ModuleLoader__.load({
           name: 'settings.section.icon',
           id: 'composer-enter-newline',
         }, SettingsIcon))
+
+        // Official shortcut reference: an optional service for the conflict
+        // check + the one editable jump row. The read-only summary itself does
+        // not depend on the service and is still installed if it is missing.
+        if (typeof ctx.inject === 'function') {
+          try {
+            ctx.inject(['shortcuts'], (scope) => {
+              let service
+              try {
+                service = scope?.shortcuts ?? (typeof scope?.get === 'function' ? scope.get('shortcuts') : undefined)
+              } catch {
+                service = undefined
+              }
+              if (service === undefined || service === null) return
+              attachShortcutService(service)
+              if (scope !== null && scope !== undefined && typeof scope.effect === 'function') {
+                scope.effect(() => () => { detachShortcutService(service) }, 'composer-enter-newline: official shortcuts')
+              }
+            })
+          } catch (error) {
+            debugShortcutOnce('official shortcuts injection failed', error)
+          }
+        }
+        ctx.effect(() => () => { teardownShortcutReference() }, 'composer-enter-newline: official shortcut reference')
+        configureShortcutSurface()
       },
     }
   },

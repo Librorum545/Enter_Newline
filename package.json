@@ -1,7 +1,7 @@
 {
   "name": "dsh-enter-newline",
-  "version": "1.6.2",
-  "description": "Two composer key configurations: the plugin configuration maps Enter to a line break, Ctrl/Cmd+Enter to steer and Shift+Enter to queue, records any number of extra chords per row, and can turn an original key off inside the composer; the default configuration hot-disables the plugin and hands every key back to DSH. The whole document lives in the Host settings document (one copy per profile, shared by every browser) with browser storage as the offline cache; includes a one-click restore of the plugin default and JSON export/import of the same document.",
+  "version": "1.7.0",
+  "description": "Two composer key configurations: the plugin configuration maps Enter to a line break, Ctrl/Cmd+Enter to steer and Shift+Enter to queue, records any number of extra chords per row, and can turn an original key off inside the composer; the default configuration hot-disables the plugin and hands every key back to DSH. The whole document lives in the Host settings document (one copy per profile, shared by every browser) with browser storage as the offline cache; includes a one-click restore of the plugin default and JSON export/import of the same document. Since 1.7 it also shows a read-only summary of the active keymap (including disabled originals and recorded extras) directly above its one editable jump row in DSH's official shortcut reference; clicking that row closes the reference and opens this plugin's Settings section instead of recording. Newly recorded extras are checked against DSH's official editable and fixed shortcuts and refused with the localized owner label on conflict.",
   "license": "MIT",
   "author": "Librorum",
   "repository": {
@@ -34,8 +34,11 @@
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.19.0"
   },
+  "devDependencies": {
+    "happy-dom": "^15.11.7"
+  },
   "scripts": {
-    "test": "node test/client.test.mjs && node test/host.test.mjs",
+    "test": "node test/client.test.mjs && node test/shortcut-reference.test.mjs && node test/host.test.mjs",
     "prepublishOnly": "npm test"
   },
   "exports": {
