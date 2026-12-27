@@ -8,7 +8,7 @@ try {
   ({ Window } = await import('./helpers/node_modules/happy-dom/lib/index.js'))
 }
 
-// 1.7.0 official shortcut reference tests. Unlike client.test.mjs (minimal Node
+// Official shortcut reference tests. Unlike client.test.mjs (minimal Node
 // stubs for the keydown path), this harness uses a real DOM implementation:
 // document capture/bubble clicks, MutationObserver, input events and layout
 // classes shaped like the shipped CSS-module DOM.
@@ -170,7 +170,7 @@ const makeHostForm = value => {
 let lastLogs = { info: [], warn: [], debug: [] }
 
 /** Mount one isolated plugin instance on a fresh happy-dom window. */
-function mount({ config, service: givenService, hostValue, locale = 'zh' } = {}) {
+function mount({ config, service: givenService, hostValue, locale = 'zh', languages } = {}) {
   hooks.index = 0
   hooks.store.length = 0
   hooks.effects.clear()
@@ -178,10 +178,11 @@ function mount({ config, service: givenService, hostValue, locale = 'zh' } = {})
   const win = new Window({ url: 'https://dsh.local' })
   win.__ModuleLoader__ = { load(registration) { win.registration = registration } }
   if (config !== undefined) win.localStorage.setItem(CONFIG_KEY, JSON.stringify(config))
-  if (locale === 'en') {
-    // The checked-in test runner is zh; the English dictionary is asserted
-    // through the registered dictionaries below.
-  }
+  // happy-dom reports English by default. Pin the simulated OS language so
+  // the plugin's "follow system" default is deterministic and can be switched.
+  const browserLanguages = languages ?? (locale === 'en' ? ['en-US', 'en'] : ['zh-CN', 'zh', 'en-US', 'en'])
+  Object.defineProperty(win.navigator, 'languages', { value: [...browserLanguages], configurable: true })
+  Object.defineProperty(win.navigator, 'language', { value: browserLanguages[0] ?? '', configurable: true })
   const logs = { info: [], warn: [], debug: [] }
   lastLogs = logs
   const realInfo = console.info
@@ -488,8 +489,8 @@ const flattenHostDoc = config => ({
 // === 1. One registered command + one read-only summary =====================
 {
   const env = mount()
-  assert.equal(pkg.version, '1.7.0')
-  assert.equal(env.test.VERSION, '1.7.0')
+  assert.equal(pkg.version, '1.7.1')
+  assert.equal(env.test.VERSION, '1.7.1')
   assert.equal(env.service.commands.size, 1, 'exactly one command is registered for this plugin')
   assert.equal(env.service.registerCalls.length, 1)
   const command = env.service.commands.get(JUMP_ID)
@@ -1075,6 +1076,105 @@ const recordKey = (env, init) => {
   }, 'the summary still paints the recorded legacy chord as a separate key line')
   await env.cleanup()
   console.log('shortcut reference: legacy extras untouched ok')
+}
+
+// Plugin-level interface language: default follows the simulated system,
+// explicit choices re-register the jump command with its new label, refresh
+// the navigation label, and repaint an already-open read-only summary.
+{
+  const EN_TITLE = 'Enter newline settings (Enter-Newline)'
+  const EN_JUMP = 'Click to open plugin settings'
+  const env = mount({ languages: ['en-US', 'en'] })
+  const section = env.registrations.find(entry => entry.options.name === 'settings.section')
+  const latestCatalogLabel = () => env.service.catalog.getSnapshot().find(row => row.id === JUMP_ID)?.label
+  assert.equal(env.api().getStatus().language.preference, 'system')
+  assert.equal(env.api().getStatus().language.resolved, 'en')
+  assert.equal(env.test.activeLanguage(), 'en')
+  assert.equal(section.options.label(), 'Enter newline', 'an English system gives the English navigation label by default')
+  assert.equal(env.service.commands.get(JUMP_ID).label(), EN_JUMP)
+  assert.equal(latestCatalogLabel(), EN_JUMP, 'the official catalog carries the English jump label')
+
+  const ref = openReference(env)
+  await flush()
+  assert.ok(ref.summary())
+  assert.equal(ref.summary().querySelector('h3').textContent, EN_TITLE)
+  assert.deepEqual(summaryShape(ref.summary()), {
+    actions: [
+      { action: 'newline', label: 'Line break', keys: ['Enter'] },
+      { action: 'steer', label: 'Steer', keys: ['Ctrl/Cmd + Enter'] },
+      { action: 'queue', label: 'Queue', keys: ['Shift + Enter'] },
+    ],
+    disabled: [],
+  }, 'the open shortcut summary is fully English on an English system')
+  const registersBefore = env.service.registerCalls.length
+
+  // Explicit Chinese changes the active language while the reference is open.
+  env.test.setLanguagePreference('zh')
+  await flush()
+  assert.equal(env.dictionaries.length, 2, 'the plugin republishes its dictionaries to advance the official locale revision')
+  assert.equal(section.options.label(), 'Enter 换行')
+  assert.equal(env.service.commands.get(JUMP_ID).label(), JUMP_LABEL)
+  assert.equal(latestCatalogLabel(), JUMP_LABEL, 'the official catalog snapshots the new localized label')
+  assert.equal(env.service.registerCalls.length, registersBefore + 1, 'the one jump command is re-registered to refresh its label')
+  assert.equal(ref.summary().querySelector('h3').textContent, TITLE, 'an already-open summary switches immediately')
+  assert.deepEqual(summaryShape(ref.summary()).actions.map(row => row.label), ['换行', '插话发送', '排队发送'])
+  ref.dialog.remove()
+  await flush()
+
+  // A freshly opened reference uses the new label as its anchor.
+  const chineseRef = openReference(env)
+  await flush()
+  assert.equal(chineseRef.summary().nextElementSibling, chineseRef.ownRow)
+  assert.deepEqual(summaryShape(chineseRef.summary()).actions[0], {
+    action: 'newline', label: '换行', keys: ['Enter'],
+  })
+
+  // Back to follow-system: the simulated English system lights up English.
+  env.test.setLanguagePreference('system')
+  await flush()
+  assert.equal(env.api().getStatus().language.preference, 'system')
+  assert.equal(env.api().getStatus().language.resolved, 'en')
+  assert.equal(section.options.label(), 'Enter newline')
+  assert.equal(latestCatalogLabel(), EN_JUMP)
+  assert.equal(chineseRef.summary().querySelector('h3').textContent, EN_TITLE)
+  chineseRef.dialog.remove()
+  await flush()
+
+  const systemRef = openReference(env)
+  await flush()
+  assert.equal(systemRef.summary().nextElementSibling, systemRef.ownRow)
+  assert.equal(systemRef.summary().querySelector('h3').textContent, EN_TITLE)
+
+  // A browser languagechange event re-resolves follow-system live, including
+  // the open summary and the label cached by the official shortcut registry.
+  const registersBeforeEvent = env.service.registerCalls.length
+  Object.defineProperty(env.win.navigator, 'languages', { value: ['zh-CN', 'zh'], configurable: true })
+  env.win.dispatchEvent(new env.win.Event('languagechange'))
+  await flush()
+  assert.equal(env.api().getStatus().language.preference, 'system', 'system changes never persist an explicit language')
+  assert.equal(env.api().getStatus().language.resolved, 'zh')
+  assert.equal(section.options.label(), 'Enter 换行')
+  assert.equal(env.service.commands.get(JUMP_ID).label(), JUMP_LABEL)
+  assert.equal(latestCatalogLabel(), JUMP_LABEL)
+  assert.equal(systemRef.summary().querySelector('h3').textContent, TITLE)
+  assert.deepEqual(summaryShape(systemRef.summary()).actions.map(row => row.label), ['换行', '插话发送', '排队发送'])
+  assert.equal(env.service.registerCalls.length, registersBeforeEvent + 1)
+  assert.equal(env.win.localStorage.getItem('composer-enter-newline:language'), 'system', 'an explicit return to follow-system is stored as such')
+
+  // An explicit English choice now overrides the Chinese system, and a later
+  // system change leaves both the plugin and its open summary untouched.
+  env.test.setLanguagePreference('en')
+  await flush()
+  assert.equal(env.api().getStatus().language.resolved, 'en')
+  assert.equal(env.api().getStatus().language.system, 'zh')
+  assert.equal(systemRef.summary().querySelector('h3').textContent, EN_TITLE)
+  Object.defineProperty(env.win.navigator, 'languages', { value: ['en-US'], configurable: true })
+  env.win.dispatchEvent(new env.win.Event('languagechange'))
+  await flush()
+  assert.equal(env.api().getStatus().language.preference, 'en', 'an explicit choice ignores the system language event')
+  assert.equal(section.options.label(), 'Enter newline')
+  await env.cleanup()
+  console.log('shortcut reference: plugin interface language + shortcut label refresh ok')
 }
 
 console.log('shortcut-reference DOM harness: all assertions passed')

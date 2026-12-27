@@ -9,9 +9,9 @@
  * Every field is `.volatile()`: the settings service skips a namespace whose
  * Config has no volatile field, and refuses writes outside one. The four flat
  * fields keep the names this plugin has used since 1.2 (they were the browser
- * storage keys back then), and the two added in 1.6 (`disabled`, `extras`) only
- * add fields — no name changes, so an existing document keeps working without a
- * migration.
+ * storage keys back then), the two added in 1.6 (`disabled`, `extras`) and the
+ * interface language added in 1.7.1 only add fields — no name changes, so an
+ * existing document keeps working without a migration.
  *
  * The `extras` chords are plain strings on purpose: the shape of a chord is a
  * client concern, and the Host only guarantees the type and the volatile path.
@@ -34,6 +34,8 @@ const SCHEMATERY = '@deepseek-ai/schemastery'
 const SELF = 'dsh-enter-newline'
 /** The three absolute actions a gesture can carry. */
 const ACTIONS = ['newline', 'steer', 'queue']
+/** Interface-language preferences; "system" lets the browser/OS language choose. */
+const LANGUAGES = ['system', 'zh', 'en']
 /** Directory holding this module, for the profile-link match. */
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url))
 
@@ -100,6 +102,10 @@ if (z === undefined) {
 const Action = z === undefined
   ? undefined
   : z.union(ACTIONS.map(action => z.const(action)))
+/** One interface-language preference; anything else is refused by the Host. */
+const Language = z === undefined
+  ? undefined
+  : z.union(LANGUAGES.map(language => z.const(language)))
 
 /**
  * Volatile user preferences, keyed by the names the plugin has always used.
@@ -128,6 +134,9 @@ export const Config = z === undefined ? undefined : z.object({
     ctrlEnter: z.array(z.string()).default([]),
     shiftEnter: z.array(z.string()).default([]),
   }).default({ enter: [], ctrlEnter: [], shiftEnter: [] }).volatile(),
+  // Plugin-level UI language, independent of DSH's own locale preference.
+  // Missing values in older documents resolve to "system".
+  language: Language.default('system').volatile(),
 })
 
 /**

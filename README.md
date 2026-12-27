@@ -22,9 +22,10 @@
 - **改版失败安全**：`[data-composer-input]` 不存在时只告警一次，并在输入框卡片内吞掉发送类 Enter（含 Ctrl/Cmd+Enter）——宁可“回车没反应”，也不把半截草稿发出去；Shift+Enter 仍由宿主换行
 - **全 composer 生效**：主输入框和右侧边栏的子智能体会话一视同仁；只改前端按键映射，不改变 Host 的投递语义。
 - **侧边对话联动（可选，仅旧版侧边栏）**：`dsh-better-sidebar` 0.33 及更早版本仍自带侧边对话的独立输入框与发送键；装了这类版本时，设置页会以只读方式显示它侧边对话当前的发送键，并可打开「跟随本插件的映射」——打开后本插件的 Enter 语义会被投影写入侧边栏自己的设置（Enter 换行 → 侧边栏改用 Ctrl/Cmd+Enter 发送），全程走它自己的按键实现，不抢键、不替换输入框。`dsh-better-sidebar` 0.34+ 已改用官方侧边对话的 Host composer，本插件的主输入框映射会直接生效，旧联动自动停用
-- **可观测和迁移**：`window.__dshEnterNewline` 暴露预设、映射、停用开关、等价键、`busyEnter`、锚点状态、持久化位置、最近一次按键决策与菜单拦截计数；设置页「复制诊断」一键取快照。配置可导出/导入同一份 JSON 文档；浏览器存储写失败时页面会明说“只在本次会话生效”，不谎报已保存，恢复写入后提示自动撤掉
+- **可观测和迁移**：`window.__dshEnterNewline` 暴露预设、映射、停用开关、等价键、界面语言、`busyEnter`、锚点状态、持久化位置、最近一次按键决策与菜单拦截计数；设置页「复制诊断」一键取快照。配置可导出/导入同一份 JSON 文档；浏览器存储写失败时页面会明说“只在本次会话生效”，不谎报已保存，恢复写入后提示自动撤掉
 - **配置跟着 profile 走**：整份配置写进 Host 的用户设置文档（一条插件行一份），桌面端和任何打开同一 profile 的浏览器共用同一份；`localStorage` 是离线缓存与回退。1.6 不再做版本迁移，只保留一条只读的种子：新存储键缺失时把 1.5 的两个旧键读一次，保证升级后首启显示的是你原来的配置而不是默认值
-- **轻量**：只有一个直接依赖 `@deepseek-ai/schemastery`（Host 用它声明可写入的设置 schema，DSH 0.2.2 与 0.3.0-rc.3 自带 3.19.0）；键位逻辑仍在浏览器半件 `client.js` (约 160 KB，含注释)，无构建步骤，用 `link:` 安装时改完保存约半秒热加载
+- **界面语言**：设置页「导出 / 导入」下方可选「跟随系统 / 中文 / English」，默认跟随系统，按系统语言自动显示中文或英文（其他系统语言回退英文）。选择立即生效并保存，重载后保持，也写进 Host 文档供同一 profile 使用；它是插件自己的偏好，不会改 DSH 的全局语言，也不进入导出／导入的键位 JSON
+- **轻量**：只有一个直接依赖 `@deepseek-ai/schemastery`（Host 用它声明可写入的设置 schema，DSH 0.2.2 与 0.3.0-rc.3 自带 3.19.0）；键位逻辑仍在浏览器半件 `client.js` (约 181 KB，含注释)，无构建步骤，用 `link:` 安装时改完保存约半秒热加载
 
 ## 安装
 
@@ -82,22 +83,21 @@ DSH 0.3.0-rc.3 本身要求 Node `^24.22.3 || >=26.13.1`，但插件不依赖新
 
 **允许但提示一次**：`Ctrl+Alt+字母`。Windows 上 `Ctrl+Alt` 就是 AltGr，部分键盘布局会因此打出字符（`@`、`€`）；提示不阻止保存。
 
-**同时检查 DSH 官方快捷键（1.7）**：录制新等价键时，插件会读取 DSH 的 `shortcuts` 服务，把这次按键的物理 `event.code` 与实际修饰键逐一比对官方可编辑命令的生效绑定和固定键位（发送、换行、互补的 Queue／Steer、`/`、`@` 等）。命中时当场拒绝，草稿不变，并在该行写明占用者，例如在 0.3.0-rc.3 中录制 `Ctrl+Shift+B` 会得到“与 DSH 快捷键冲突: Ctrl+Shift+B — 展开／收起右侧栏”。插件的内部校验（重复、保留键、无修饰可打印键、`Esc`、AltGr 提示）仍先执行；`shortcuts` 服务不可用或平台无法识别时退回旧校验，不阻断录制。按物理键比对意味着 Windows 与 macOS 的 `primary`（Ctrl／Cmd）按各自平台展开；`extras` 字符串格式没有改，因此**旧等价键不会自动回溯检查**，设置页会提示，可移除后重新录制以检查。
+**同时检查 DSH 官方快捷键**：录制新等价键时，插件会读取 DSH 的 `shortcuts` 服务，把这次按键的物理 `event.code` 与实际修饰键逐一比对官方可编辑命令的生效绑定和固定键位（发送、换行、互补的 Queue／Steer、`/`、`@` 等）。命中时当场拒绝，草稿不变，并在该行写明占用者，例如在 0.3.0-rc.3 中录制 `Ctrl+Shift+B` 会得到“与 DSH 快捷键冲突: Ctrl+Shift+B — 展开／收起右侧栏”。插件的内部校验（重复、保留键、无修饰可打印键、`Esc`、AltGr 提示）仍先执行；`shortcuts` 服务不可用或平台无法识别时退回旧校验，不阻断录制。按物理键比对意味着 Windows 与 macOS 的 `primary`（Ctrl／Cmd）按各自平台展开；`extras` 字符串格式没有改，因此**旧等价键不会自动回溯检查**，设置页会提示，可移除后重新录制以检查。
 
 录制按 `event.key` 记录（显示与按键一致）；换键盘布局后需要重录。`Cmd`/`Meta` 与 `Ctrl` 归一，所以 macOS 上显示为 `Cmd+…`、存储仍是 `Ctrl+…`。
 
 ## 官方快捷键弹层
 
-1.7 把当前生效的键位摘要放进 DSH 自带的快捷键速查（官方默认 `Ctrl+/`，也可从 **设置 → 通用设置 → 交互与快捷键 → 编辑快捷键** 打开）：
+当前生效的键位摘要放进 DSH 自带的快捷键速查（官方默认 `Ctrl+/`，也可从 **设置 → 通用设置 → 交互与快捷键 → 编辑快捷键** 打开），显示范例如下：
 
 ```text
 换行设置 (Enter-Newline)
-  换行                                  Enter
-                                  Alt + Enter
-  插话发送                    Ctrl/Cmd + Enter
-  排队发送                        Shift + Enter
-
-点击跳转到插件设置页                       暂无快捷键
+换行                    Enter
+                        Alt + Enter
+插话发送                Ctrl/Cmd + Enter
+排队发送                Shift + Enter
+点击跳转到插件设置页    暂无快捷键
 ```
 
 - **只读摘要（官方只读快捷键模板）**：标题为「换行设置 (Enter-Newline)」，紧贴在本插件跳转行的正上方。前三类行直接克隆官方固定只读行的 DOM 结构与运行时 class（行、`commandLabel`、`binding`、`ShortcutKeys`／`fixedKeyBadge`、`kbd` 与 `+` 分隔符），不是插件自绘的箭头文本；右侧键位与官方「换行　Shift + Enter」「发送消息　Enter」同款。摘要没有任何按钮、链接或可编辑控件。
@@ -149,12 +149,13 @@ DSH 0.3.0-rc.3 本身要求 Node `^24.22.3 || >=26.13.1`，但插件不依赖新
 
 | 层 | 位置 | 作用 |
 |---|---|---|
-| Host 设置文档 | profile 的 patch 文件里 `composer-enter-newline` 这条的 `config`（`preset` + 三个动作字段 + `disabled` + `extras`） | 唯一事实源：同一个 profile 共用，可手改 YAML，随 profile 备份/迁移 |
-| 浏览器本地 | `composer-enter-newline:config`（同一份文档，`bindings` 嵌一层） | 离线缓存与回退：Host 读不到时照常用；每次写入都会同步 |
+| Host 设置文档 | profile 的 patch 文件里 `composer-enter-newline` 这条的 `config`（键位为 `preset` + 三个动作字段 + `disabled` + `extras`；界面语言另存为 `language`） | 唯一事实源：同一个 profile 共用，可手改 YAML，随 profile 备份/迁移 |
+| 浏览器本地 | `composer-enter-newline:config`（键位文档，`bindings` 嵌一层）与 `composer-enter-newline:language`（界面语言偏好） | 离线缓存与回退：Host 读不到时照常用；每次写入都会同步 |
 
 - **写入是乐观的**：点保存/切预设会立刻按新配置生效并写本地缓存，随后写 Host；Host 接受就显示“已同步”，拒绝或连不上则保留本地值并在页面说明「Host 未接受写入 / 连不上 Host 设置」。不会出现“说已保存、其实没存”的情况。
 - **Host 不可用时**（`@deepseek-ai/schemastery` 没解析到、或设置服务没挂载）完全退回浏览器本地：只用本地存储，页面显示「仅本浏览器」。Host 没就绪期间做的保存只落本地，等它可用后再补写进文档，不会被 Host 的旧值顶回去。
 - **唯一保留的兼容读取（只读）**：`composer-enter-newline:config` 不存在、而 1.5 的两个旧键（`:bindings:v1`、`:preset`）有时，插件会用它们推导出整份文档并立刻写进新键。目的只有一个：升级后第一次启动时，即使 Host 设置服务还没就绪，页面显示的也是你原来的配置而不是默认值。它不写 Host、不打标记、不删旧键；此后旧键不再被读写。Host 可用但文档里没有任何用户字段时仍以 Host 为准（那属于跨版本直接安装，本版不做迁移）。
+- **界面语言独立持久化**：1.7.1 的 `language` 可取 `system` / `zh` / `en`，缺省是 `system`；1.7.0 的 Host 文档没有这个字段，升级后按默认跟随系统，不重写旧数据。切换语言不改键位草稿，不影响「恢复插件预设」或导入键位，也不会把 `language` 写进导出的四字段 JSON。
 
 DSH 内置的「繁忙时的发送行为」说明文字（`设置 → 通用`）属于 `ui-conversation`，不是本插件的地盘：Client locale 注册表对每个命名空间与语言只允许一个所有者，重复注册会直接抛错，所以插件不能改写那段文案，只能自己提供一页说明与配置。
 
@@ -177,7 +178,7 @@ DSH 内置的「繁忙时的发送行为」说明文字（`设置 → 通用`）
 
 **锚点失效时失败安全**：`[data-composer-input]` 不存在时（DSH 改版），插件只告警一次，并在“输入框卡片内的可编辑块”上吞掉会触达宿主发送路径的键——普通 Enter、Ctrl/Cmd+Enter，以及你停用的键；Shift+Enter 与等价键不会被吞（它们本身发不出草稿）。宁可“回车没反应”，也不把半截草稿发出去。
 
-设置页走 Client 的 `settings.section` 与 `settings.section.icon` 槽位：分区页由插件注册（`order: 5`，紧跟「通用设置」），导航图标与分区同 id，文案注册在插件自己的 locale 命名空间里，切换语言时整页跟随。
+设置页走 Client 的 `settings.section` 与 `settings.section.icon` 槽位：分区页由插件注册（`order: 5`，紧跟「通用设置」），导航图标与分区同 id，文案注册在插件自己的 locale 命名空间里。中英文字典仍然注册给 DSH，但页面、导航项、快捷键摘要与跳转行都按本插件自己的 `language` 偏好翻译：`system` 取 `navigator.languages` 中首个受支持的主语言标签（`zh` 或 `en`），其余回退英文；显式 `zh` / `en` 覆盖系统语言。切换时通过官方 locale 的 revision 让槽位重算导航标签，并重新注册唯一一条快捷键跳转命令，让官方快捷键目录取到新语言的标签；DSH 自身的界面语言保持不变。
 
 ## 边界
 
@@ -238,6 +239,7 @@ window.__dshEnterNewline.inspect()        // 快照的格式化 JSON
 | `menuBlocks` | 被“菜单无高亮”吞掉的次数 |
 | `host` | Host 持久化状态：`synced`（已同步）/ `local`（Host 还没答复，先用本地）/ `rejected`（Host 拒绝写入）/ `offline`（连不上 Host）/ `unavailable`（没有 Host 设置服务） |
 | `hostRevision` | 最近一次 Host 快照的 revision（诊断并发写入用），未读到时为 `null` |
+| `language` | 插件界面语言：`{ preference, resolved, system }`，分别是保存的偏好（`system` / `zh` / `en`）、当前实际使用的 `zh` / `en`，以及按系统语言列表解析出的 `zh` / `en` |
 | `storage` | `host`（配置在 Host 文档里）/ `local`（只在本浏览器）/ `volatile`（浏览器存储也不可用，仅本次会话） |
 | `sideChat` | 侧边对话联动：`{ present, mode, follow, namespaces, unsupported, sync }`。`present` = 检测到 `dsh-better-sidebar`；`mode` = 它当前的发送键（`enter` / `mod-enter` / `null`）；`follow` = 跟随开关；`namespaces` = 设置文档报告的命名空间条数（排查“未检测到”用，`null` 表示还没读到）；`unsupported` = 检测到 0.34+ 已移除独立的发送键设置（旧联动停用，`mode` 为 `null`）；`sync` = `off` / `on` / `rejected` / `conflict` |
 
@@ -268,6 +270,7 @@ window.__dshEnterNewline.inspect()        // 快照的格式化 JSON
 - 1.3–1.5 导出的 `{ plugin, format: 1, … }` 文件不再被接受：本版只认单一文档形状，没有兼容解析分支。旧的导出 JSON 重新导出一次即可。
 - 1.7 的官方快捷键冲突感知只覆盖本插件**新录制**的等价键：DSH 官方可编辑 command 与固定键位的生效绑定会被拒绝并指出占用者；旧配置里的 `extras` 字符串无法可靠反推物理键，不会自动改或回溯拒绝，可移除后重新录制检查。其他第三方改键插件（`keyboard-shortcut`、`composer-shortcuts` 等）不在 `ctx.shortcuts` 可读范围内，彼此仍不感知：同一个键谁先 `preventDefault` 谁生效。
 - 官方快捷键速查的摘要注入与跳转点击依赖 0.3.0-rc.3 的弹层语义锚点（`data-shortcut-modal="shortcuts"`、`role="search"`、行 `aria-label`／`commandLabel`、设置 `nav` 与 `aria-current`）；DSH 改版后若找不到锚点会安静地不显示摘要、不拦截点击，主按键映射与设置页不受影响。此时可在官方弹层里正常进入原行录制流程，或直接从本插件设置页改键。
+- 插件界面语言只覆盖本插件自己的设置页、导航项、快捷键摘要／跳转行和提示，不改变 DSH 的全局语言；目前只内置简体中文与英文，跟随系统时其他语言的系统会显示英文。快捷键冲突提示里的 DSH 占用者名称由宿主按其当前语言提供，跟随 DSH 自己的界面语言。
 - 重放的是合成键盘事件（`isTrusted=false`）。DSH 目前不检查这个标记；插件用 `WeakSet` 忽略自己派发的事件，不会自激。
 - 「插话/排队」依赖读取 `ui-conversation` 的 `busyEnter`；读不到时按 `queue` 处理。
 - 会话不支持插话时，「插话发送」由 composer 自行退化为排队，与 DSH 原生行为一致。
@@ -300,12 +303,19 @@ window.__dshEnterNewline.inspect()        // 快照的格式化 JSON
 - 配置切换立即写盘并立即生效；
 - 导出内容 = 存储文档、导入单一形状（缺字段/多字段/类型错/非法 chord/重复 chord/无换行/无发送/1.5 信封/裸映射），拒绝时不写存储；
 - 浏览器存储写入失败时页面明确提示且不谎报“已保存”，之后写入成功时提示自动消失；
-- Host 持久化：Host 有值时以它为准并镜像进本地缓存（含 `disabled`/`extras`）、只有四个旧字段的文档取默认值且不写入、Host 不可用时完全退回本地、保存/切预设/导入各写入一次（导入合并成一次，op 形状为 `preset` + 三动作 + `disabled` + `extras`）、被拒与离线的两种状态、别处改动实时采纳且不冲掉未保存草稿、`loading → ready` 的过渡与“先保存后补写”；
+- Host 持久化：Host 有值时以它为准并镜像进本地缓存（含 `disabled`/`extras` 与 `language`）、只有四个旧字段的文档取默认值且不写入、Host 不可用时完全退回本地、保存/切预设/导入/切语言各写入一次（导入与整份文档合并成一次，op 形状为 `preset` + 三动作 + `disabled` + `extras` + `language`）、被拒与离线的两种状态、别处改动实时采纳且不冲掉未保存草稿、`loading → ready` 的过渡与“先保存后补写”；
 - 唯一保留的兼容读取：`:config` 缺失 + 旧键存在时推导出整份文档、立刻回写新键、不写 Host；`:config` 存在或损坏时的行为；旧键不再被写入；
-- Host 半件：`Config` 六个字段都是 volatile、嵌套 volatile 的默认值、1.5 四字段文档照常解析、枚举与类型校验拒绝非法动作/非数组 extras/非布尔开关、`settings.configure({auto:false})` 绑定到本插件实例、拿不到 schema 工具时 `Config` 退化为 `undefined` 且模块照常加载；
+- Host 半件：`Config` 七个字段都是 volatile、嵌套 volatile 的默认值、1.5 四字段与 1.7 六字段文档照常解析且 `language` 默认 `system`、枚举与类型校验拒绝非法动作/非数组 extras/非布尔开关/不支持的界面语言、`settings.configure({auto:false})` 绑定到本插件实例、拿不到 schema 工具时 `Config` 退化为 `undefined` 且模块照常加载；
 - 侧边对话联动：没有 `dsh-better-sidebar` 时的说明文案、只读显示它的发送键（开关关闭时也跟随变化）、打开开关后按投影写入、写入被拒、我们自己的映射/预设变更触发的重新投影、写入进行中的旧快照不被误判为用户改动、用户手动改动导致自动关闭、`"on"` 状态重启后重新投影、命名空间按 schema 形状识别、按 `dsh-better-sidebar` 版本停用 0.34+ 已移除的旧联动（不显示开关、不写入、关闭跟随）且旧版 0.33 仍可用；
 - 中英文案键齐全且「换行」文案统一。
-- 官方快捷键弹层（1.7.0 新增）：唯一 command 的晚排序 id（排在 `inspector.toggle` 与 `session.toggleRead` 之后）／空 `defaults`／本地化 label「点击跳转到插件设置页」；摘要唯一且紧贴跳转行上方、位于“消息输入”之前；行按动作归组并使用官方只读快捷键模板（克隆官方 `row`／`commandLabel`／`binding`／`ShortcutKeys`／`fixedKeyBadge`／`kbd` class，不再输出箭头文本）；同一动作的多个键位（原键、等价键、跨行同动作）保持生效顺序、每个组合一个独立键位组；停用原键用同模板状态行显示「已停用（不换行、不发送）」，其等价键仍归入动作行；只读无交互控件；保存／Host 采纳／预设切换后即时更新；切到默认配置注销 command、移除摘要且不拦截，切回插件配置恢复；官方搜索输入、清除按钮（连列表 DOM 都不变的清除）隐藏与恢复；点击本插件行真实捕获拦截（官方 `onClick` 不触发、头关闭、经直接设置按钮或 rc.3「更多→设置」账号菜单打开设置并激活 `aria-current="true"` 的「Enter 换行」）；设置已打开复用；异步设置面板等待；导航项缺失只开设置并通过 `aria-live` 提示；只拦本人行，别家可编辑行／fixed 行／搜索／恢复默认不拦，`shortcut-edit` 已打开不拦；弹层关闭／重开不重复，HMR dispose 后观察器、command、摘要与 live region 清理；注册失败／catalog 不可读／无 `shortcuts` 服务时摘要回退到“消息输入”前且不误拦；录制冲突覆盖官方 editable、其他插件 command、fixedCatalog、null binding、Windows／macOS（含原始 `primary` 展开、Control 与 Meta 区分）、服务缺失与未知平台退路、旧 `extras` 不自动改写；
+- 界面语言：默认跟随系统、中文/英文显式覆盖、系统语言解析（中文变体、大小写、混合语言列表、其他语言回退英文、缺失/非法值）与浏览器 `languagechange` 事件；下拉位于「导出 / 导入」下方，选项与提示双语完整；切换立即更新页面、导航标签、快捷键跳转命令标签和已打开摘要；未保存键位草稿在切换时保留，显式选择重载后恢复，损坏偏好回退；已显示的导入错误/成功与延迟返回的剪贴板提示随语言切换，复制诊断成功不留下幽灵报错；导出／导入仍为四字段，恢复预设和导入键位不改语言；Host 采纳、持久化 `language`、旧 Host 文档默认跟随系统、外部修改实时采纳；英文逐键无空值、无残留中文、占位符一致，修正侧边对话旧英文说明。
+- 官方快捷键弹层：唯一 command 的晚排序 id（排在 `inspector.toggle` 与 `session.toggleRead` 之后）／空 `defaults`／本地化 label「点击跳转到插件设置页」；摘要唯一且紧贴跳转行上方、位于“消息输入”之前；行按动作归组并使用官方只读快捷键模板（克隆官方 `row`／`commandLabel`／`binding`／`ShortcutKeys`／`fixedKeyBadge`／`kbd` class，不再输出箭头文本）；同一动作的多个键位（原键、等价键、跨行同动作）保持生效顺序、每个组合一个独立键位组；停用原键用同模板状态行显示「已停用（不换行、不发送）」，其等价键仍归入动作行；只读无交互控件；保存／Host 采纳／预设切换后即时更新；切到默认配置注销 command、移除摘要且不拦截，切回插件配置恢复；官方搜索输入、清除按钮（连列表 DOM 都不变的清除）隐藏与恢复；点击本插件行真实捕获拦截（官方 `onClick` 不触发、头关闭、经直接设置按钮或 rc.3「更多→设置」账号菜单打开设置并激活 `aria-current="true"` 的「Enter 换行」）；设置已打开复用；异步设置面板等待；导航项缺失只开设置并通过 `aria-live` 提示；只拦本人行，别家可编辑行／fixed 行／搜索／恢复默认不拦，`shortcut-edit` 已打开不拦；弹层关闭／重开不重复，HMR dispose 后观察器、command、摘要与 live region 清理；注册失败／catalog 不可读／无 `shortcuts` 服务时摘要回退到“消息输入”前且不误拦；录制冲突覆盖官方 editable、其他插件 command、fixedCatalog、null binding、Windows／macOS（含原始 `primary` 展开、Control 与 Meta 区分）、服务缺失与未知平台退路、旧 `extras` 不自动改写；
+
+## 1.7.1 更新摘要
+
+- **插件自己的界面语言**：设置页最下方、紧接「导出 / 导入」之后新增「界面语言」选择，支持「跟随系统 / 中文 / English」，默认「跟随系统」。系统语言为中文时显示中文，其他情况显示英文；选择立即生效，重载后保持，并写进同一 profile 的 Host 设置文档。
+- **只切换本插件**：不改 DSH 自身的全局语言或 `<html lang>`；设置页正文、设置导航项、官方快捷键速查里的跳转行与只读摘要、复制/导入等动态提示都跟随插件语言。语言偏好独立于键位文档，导出／导入 JSON 仍是原来的四字段，1.7 的配置无需迁移。
+- **补齐英文界面**：中英文案保持逐键对应；修正侧边对话旧说明里与现状不符的“只读”字样，导入/复制提示改为保存翻译键，切换语言后已显示的错误与异步复制结果也会更新。
 
 ## 1.7.0 更新摘要
 

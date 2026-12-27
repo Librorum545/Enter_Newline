@@ -43,8 +43,8 @@ if (mod.Config === undefined) {
   const fields = fieldsOf(mod.Config)
   assert.deepEqual(
     Object.keys(fields),
-    ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras'],
-    'the four 1.5 fields plus the two added in 1.6',
+    ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras', 'language'],
+    'the four 1.5 fields, the two added in 1.6, and the language added in 1.7.1',
   )
   for (const [name, node] of Object.entries(fields)) {
     // A namespace without volatile fields is skipped by settings.describe and
@@ -55,6 +55,7 @@ if (mod.Config === undefined) {
   assert.equal(fields.enter.meta.default, 'newline')
   assert.equal(fields.ctrlEnter.meta.default, 'steer')
   assert.equal(fields.shiftEnter.meta.default, 'queue')
+  assert.equal(fields.language.meta.default, 'system')
   // The nested volatile objects carry their own defaults: a document that never
   // wrote them resolves to "nothing disabled, no extra chords".
   assert.deepEqual(fields.disabled.meta.default, { enter: false, ctrlEnter: false, shiftEnter: false })
@@ -63,7 +64,8 @@ if (mod.Config === undefined) {
   // The field names are the names the plugin has always used: adding fields is
   // what keeps an existing document valid without a migration.
   const parsed = mod.Config({})
-  assert.deepEqual(Object.keys(parsed).sort(), ['ctrlEnter', 'disabled', 'enter', 'extras', 'preset', 'shiftEnter'])
+  assert.deepEqual(Object.keys(parsed).sort(), ['ctrlEnter', 'disabled', 'enter', 'extras', 'language', 'preset', 'shiftEnter'])
+  assert.equal(parsed.language.get(), 'system')
   assert.deepEqual(parsed.disabled.get(), { enter: false, ctrlEnter: false, shiftEnter: false })
   assert.deepEqual(parsed.extras.get(), { enter: [], ctrlEnter: [], shiftEnter: [] })
 
@@ -71,6 +73,7 @@ if (mod.Config === undefined) {
   const legacy = mod.Config({ preset: 'dsh', enter: 'steer', ctrlEnter: 'queue', shiftEnter: 'newline' })
   assert.deepEqual(legacy.disabled.get(), { enter: false, ctrlEnter: false, shiftEnter: false })
   assert.deepEqual(legacy.extras.get(), { enter: [], ctrlEnter: [], shiftEnter: [] })
+  assert.equal(legacy.language.get(), 'system', 'a document written before 1.7.1 follows the system')
 
   // Every action is validated by the Host, not only by the page.
   for (const action of ['newline', 'steer', 'queue']) {
@@ -89,6 +92,10 @@ if (mod.Config === undefined) {
   assert.throws(() => mod.Config({ extras: { enter: 'Alt+Enter' } }), 'a non-array extras field is refused')
   assert.throws(() => mod.Config({ extras: { enter: [1] } }), 'a non-string chord is refused')
   assert.throws(() => mod.Config({ disabled: { enter: 'yes' } }), 'a non-boolean switch is refused')
+  for (const language of ['system', 'zh', 'en']) {
+    assert.equal(mod.Config({ language }).language.get(), language, `language=${language} is accepted`)
+  }
+  assert.throws(() => mod.Config({ language: 'fr' }), 'an unsupported interface language is refused')
 }
 
 // apply(): the generated page is turned off for this plugin's own instance.

@@ -89,6 +89,7 @@ const fakeWindow = {
   __ModuleLoader__: {
     load(registration) { fakeWindow.registration = registration },
   },
+  navigator: { languages: ['zh-CN', 'zh', 'en-US', 'en'], language: 'zh-CN' },
   // The recorder installs and removes a capture listener on demand, so removal
   // has to really work here (the plugin relies on it to stay modal-free).
   addEventListener(type, fn) { listeners.push({ type, fn }) },
@@ -111,6 +112,7 @@ const CONFIG_KEY = 'composer-enter-newline:config'
 const LEGACY_BINDINGS_KEY = 'composer-enter-newline:bindings:v1'
 const LEGACY_PRESET_KEY = 'composer-enter-newline:preset'
 const SIDE_CHAT_KEY = 'composer-enter-newline:sidechat-sync'
+const LANGUAGE_KEY = 'composer-enter-newline:language'
 
 /** @returns the stored document, parsed. */
 const storedConfig = () => JSON.parse(storage.get(CONFIG_KEY))
@@ -133,6 +135,7 @@ const createPlugin = () => registration.factory(name => {
 
 const mount = ({
   bindings, preset, disabled, extras, config, legacy, busyEnter, sidebar, sidebarVersion, sidechatFollow, host,
+  languages = ['zh-CN', 'zh', 'en-US', 'en'], clipboard, language,
 } = {}) => {
   listeners = []
   disposers.length = 0
@@ -145,6 +148,12 @@ const mount = ({
   storage.delete(CONFIG_KEY)
   storage.delete(LEGACY_BINDINGS_KEY)
   storage.delete(LEGACY_PRESET_KEY)
+  storage.delete(LANGUAGE_KEY)
+  fakeWindow.navigator = {
+    languages: [...languages],
+    language: languages[0] ?? '',
+    ...(clipboard === undefined ? {} : { clipboard }),
+  }
   if (config !== undefined) {
     storage.set(CONFIG_KEY, JSON.stringify(config))
   } else if (legacy !== undefined) {
@@ -161,6 +170,7 @@ const mount = ({
   }
   if (sidechatFollow === undefined) storage.delete(SIDE_CHAT_KEY)
   else storage.set(SIDE_CHAT_KEY, sidechatFollow ? 'on' : 'off')
+  if (language !== undefined) storage.set(LANGUAGE_KEY, language)
 
   const plugin = createPlugin()
   const registrations = []
@@ -507,6 +517,7 @@ assert.deepEqual(Object.keys(zh).sort(), [
   'error.escape', 'error.noNewline', 'error.printable', 'error.reserved',
   'io.badChord', 'io.badJson', 'io.badShape', 'io.copy', 'io.copyFailed', 'io.copied',
   'io.export', 'io.import', 'io.imported', 'io.title',
+  'language.hint', 'language.system', 'language.title',
   'nav', 'page.title',
   'preset.dsh', 'preset.dsh.desc', 'preset.plugin', 'preset.plugin.desc', 'preset.title',
   'row.ctrlEnter', 'row.enter', 'row.shiftEnter',
@@ -776,8 +787,11 @@ assert.equal(api.version, pkg.version, 'the API version matches package.json')
 assert.equal(first.plugin.__test.VERSION, pkg.version, 'the bundled VERSION constant matches package.json')
 assert.deepEqual(Object.keys(api.getStatus()).sort(), [
   'anchor', 'bindings', 'busyEnter', 'composers', 'disabled', 'extras', 'host', 'hostRevision',
-  'lastKey', 'menuBlocks', 'plugin', 'preset', 'sideChat', 'storage', 'version',
+  'language', 'lastKey', 'menuBlocks', 'plugin', 'preset', 'sideChat', 'storage', 'version',
 ])
+assert.deepEqual(api.getStatus().language, {
+  preference: 'system', resolved: 'zh', system: 'zh',
+}, 'the default follows the simulated Chinese system language')
 assert.deepEqual(api.getStatus().sideChat, {
   present: false,
   mode: null,
@@ -906,15 +920,20 @@ const mountPage = (options) => {
   const mounted = mount(options)
   const page = mounted.registrations.find(r => r.options.name === 'settings.section').component
   const dict = mounted.dictionaries[0].zh
+  const en = mounted.dictionaries[0].en
   const render = () => {
     hooks.index = 0
     const t = (key, params) => (dict[key] ?? `!!${key}`)
       .replace(/\{(\w+)\}/g, (match, name) => (params?.[name] === undefined ? match : String(params[name])))
     return page({ t })
   }
-  return { ...mounted, page, dict, render }
+  return { ...mounted, page, dict, en, render }
 }
-const selects = tree => elementsOf(tree, 'select')
+const LANGUAGE_SELECT_ID = 'composer-enter-newline-language'
+const allSelects = tree => elementsOf(tree, 'select')
+// The action rows are the three gesture selects; the language picker is its own control.
+const selects = tree => allSelects(tree).filter(el => el.props.id !== LANGUAGE_SELECT_ID)
+const languageSelect = tree => allSelects(tree).find(el => el.props.id === LANGUAGE_SELECT_ID)
 const buttons = tree => elementsOf(tree, 'button')
 const button = (tree, label) => buttons(tree).find(el => textOf(el) === label)
 const radio = (tree, label) => buttons(tree).find(el => el.props.role === 'radio' && textOf(el).includes(label))
@@ -1638,7 +1657,7 @@ await wait(0)
 assert.equal(early.hostForm.calls.length, 1, 'the pre-answer save is written once the row is ready')
 assert.deepEqual(
   early.hostForm.calls[0].map(op => op.path.join('.')),
-  ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras'],
+  ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras', 'language'],
   'one mutation carries the whole document',
 )
 assert.deepEqual(
@@ -1667,7 +1686,7 @@ button(tree, '保存').props.onClick()
 await wait(0)
 assert.equal(hosted.hostForm.calls.length, writesBeforeSave + 1, 'one mutation per save')
 const saveOps = hosted.hostForm.calls.at(-1)
-assert.deepEqual(saveOps.map(op => op.path.join('.')), ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras'])
+assert.deepEqual(saveOps.map(op => op.path.join('.')), ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras', 'language'])
 assert.deepEqual(saveOps.map(op => op.value), [
   'plugin',
   'newline',
@@ -1675,6 +1694,7 @@ assert.deepEqual(saveOps.map(op => op.value), [
   'queue',
   { enter: false, ctrlEnter: false, shiftEnter: true },
   { enter: [], ctrlEnter: [], shiftEnter: [] },
+  'system',
 ])
 assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
 
@@ -1770,6 +1790,7 @@ assert.deepEqual(importing.hostForm.calls.at(-1).map(op => op.value), [
   'steer',
   { enter: false, ctrlEnter: true, shiftEnter: false },
   { enter: [], ctrlEnter: [], shiftEnter: ['Alt+Enter'] },
+  'system',
 ])
 
 // --- the chord recorder ----------------------------------------------------
@@ -1911,6 +1932,297 @@ button(tree, '放弃').props.onClick()
 tree = suite.render()
 assert.equal(listeners.filter(l => l.type === 'keydown').length, 1, 'discard disarms the recorder')
 assert.equal(textOf(rowRecordButtons(tree)[0]), dict['chord.record'])
+
+// --- interface language -----------------------------------------------------
+{
+  const pickLanguage = pageTree => allSelects(pageTree).find(el => el.props.id === LANGUAGE_SELECT_ID)
+  const optionLabels = select => elementsOf(select, 'option').map(option => textOf(option))
+  const pageSection = mounted => mounted.registrations.find(r => r.options.name === 'settings.section')
+
+  // Pure normalization and system-language resolution.
+  assert.equal(t.DEFAULT_LANGUAGE, 'system')
+  assert.deepEqual(t.LANGUAGE_OPTIONS, ['system', 'zh', 'en'])
+  for (const valid of ['system', 'zh', 'en']) assert.equal(t.normalizeLanguagePreference(valid), valid)
+  for (const invalid of [undefined, null, '', 'fr', 'zh-CN', 42]) {
+    assert.equal(t.normalizeLanguagePreference(invalid), 'system', `invalid preference ${String(invalid)} follows system`)
+  }
+  assert.equal(t.resolveSystemLanguage('zh-CN'), 'zh')
+  assert.equal(t.resolveSystemLanguage(['zh-Hant-TW']), 'zh')
+  assert.equal(t.resolveSystemLanguage(['ZH_cn']), 'zh')
+  assert.equal(t.resolveSystemLanguage(['en-GB']), 'en')
+  assert.equal(t.resolveSystemLanguage(['fr-FR', 'ja-JP', 'zh-CN', 'en-US']), 'zh', 'first supported system preference wins')
+  assert.equal(t.resolveSystemLanguage(['ja-JP', 'zh-CN', 'en-US']), 'zh')
+  assert.equal(t.resolveSystemLanguage(['fr-FR', 42, 'en-US']), 'en')
+  assert.equal(t.resolveSystemLanguage(['fr-FR']), 'en', 'unsupported system languages fall back to English')
+  assert.equal(t.resolveSystemLanguage([]), 'en')
+  assert.equal(t.resolveSystemLanguage(null), 'en')
+  assert.equal(t.resolveSystemLanguage(undefined), 'en')
+
+  // Both dictionaries are complete, non-empty, placeholder-balanced, and the
+  // English side contains no leftover Chinese or stale side-chat wording.
+  for (const [key, value] of Object.entries(dict)) {
+    assert.equal(typeof value, 'string', `zh ${key} is a string`)
+    assert.notEqual(value.trim(), '', `zh ${key} is not empty`)
+  }
+  for (const [key, value] of Object.entries(en)) {
+    assert.equal(typeof value, 'string', `en ${key} is a string`)
+    assert.notEqual(value.trim(), '', `en ${key} is not empty`)
+    assert.equal(/[\u3400-\u9fff]/.test(value), false, `en ${key} has no untranslated Chinese`)
+    const placeholders = text => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort()
+    assert.deepEqual(placeholders(value), placeholders(dict[key]), `${key} keeps the same placeholders in both languages`)
+  }
+  assert.equal(en['sideChat.mode.enter'].includes('read-only'), false, 'the old English side-chat note is gone')
+  assert.equal(en['sideChat.mode.modEnter'].includes('read-only'), false)
+  assert.equal(en['language.title'], 'Interface language')
+  assert.equal(en['language.system'], 'Follow system')
+
+  // Default: the selector is below export/import, follows a Chinese system,
+  // and persists no explicit language preference.
+  suite = mountPage({ languages: ['zh-CN', 'en-US'] })
+  tree = suite.render()
+  let picker = pickLanguage(tree)
+  assert.ok(picker, 'the page renders the language selector')
+  assert.equal(picker.props.value, 'system', 'the default is follow system')
+  assert.deepEqual(optionLabels(picker), ['跟随系统', '中文', 'English'])
+  assert.ok(textOf(tree).includes(dict['language.title']))
+  assert.ok(textOf(tree).includes(dict['language.hint']))
+  const linear = flatten(tree)
+  const languageIndex = linear.indexOf(picker)
+  const importIndex = linear.indexOf(button(tree, '导入'))
+  assert.ok(languageIndex > importIndex, 'the language selector sits below the export/import controls')
+  assert.equal(importIndex > linear.indexOf(elementsOf(tree, 'textarea')[0]), true)
+  assert.deepEqual(fakeWindow.__dshEnterNewline.getStatus().language, {
+    preference: 'system', resolved: 'zh', system: 'zh',
+  })
+  assert.equal(storage.has(LANGUAGE_KEY), false, 'following the system writes no explicit language')
+
+  // Choosing English switches every settings-page string immediately, leaves
+  // the preference in browser storage, and updates the section label callback.
+  picker.props.onChange({ target: { value: 'en' } })
+  tree = suite.render()
+  picker = pickLanguage(tree)
+  const englishText = textOf(tree)
+  assert.equal(picker.props.value, 'en')
+  assert.equal(storage.get(LANGUAGE_KEY), 'en')
+  assert.deepEqual(optionLabels(picker), ['Follow system', '中文', 'English'])
+  for (const key of [
+    'page.title', 'action.newline', 'action.steer', 'action.queue', 'preset.title', 'preset.dsh',
+    'preset.plugin', 'button.save', 'button.restoreDefault', 'button.discard', 'io.title',
+    'io.export', 'io.copy', 'io.import', 'diagnostics.copy', 'sideChat.title', 'language.title',
+    'language.hint',
+  ]) assert.ok(englishText.includes(en[key]), `English page shows ${key}`)
+  assert.ok(englishText.includes('Active: Enter = Line break · Ctrl/Cmd+Enter = Steer · Shift+Enter = Queue'))
+  assert.ok(englishText.includes('中文'), 'the native language names stay selectable in English')
+  for (const chinese of [dict['page.title'], dict['preset.title'], dict['button.save'], dict['io.title'], dict['diagnostics.copy']]) {
+    assert.equal(englishText.includes(chinese), false, `English page does not retain ${chinese}`)
+  }
+  assert.equal(englishText.includes('!!'), false, 'no missing English keys')
+  assert.equal(pageSection(suite).options.label(), 'Enter newline', 'the navigation label follows the plugin language')
+  assert.deepEqual(fakeWindow.__dshEnterNewline.getStatus().language, {
+    preference: 'en', resolved: 'en', system: 'zh',
+  })
+  assert.equal(storage.has(LANGUAGE_KEY), true)
+
+  // Choosing Chinese again is immediate, including from an English system.
+  picker.props.onChange({ target: { value: 'zh' } })
+  tree = suite.render()
+  assert.equal(pickLanguage(tree).props.value, 'zh')
+  assert.equal(storage.get(LANGUAGE_KEY), 'zh')
+  assert.ok(textOf(tree).includes('界面语言'))
+  assert.ok(textOf(tree).includes(dict['status.plugin'].replace('{map}', 'Enter = 换行 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter = 排队发送')))
+  assert.equal(pageSection(suite).options.label(), 'Enter 换行')
+  assert.equal(textOf(tree).includes(en['language.title']), false)
+
+  // Explicit Chinese overrides an English system; explicit English overrides
+  // a Chinese one. Switching language preserves an unsaved keymap draft.
+  let draftSuite = mountPage({ languages: ['en-US', 'en'], busyEnter: 'queue' })
+  let draftTree = draftSuite.render()
+  assert.ok(textOf(draftTree).includes('Interface language'), 'an English system starts in English by default')
+  assert.equal(pickLanguage(draftTree).props.value, 'system')
+  assert.equal(pageSection(draftSuite).options.label(), 'Enter newline')
+  selects(draftTree)[0].props.onChange({ target: { value: 'steer' } })
+  selects(draftTree)[1].props.onChange({ target: { value: 'newline' } })
+  draftTree = draftSuite.render()
+  pickLanguage(draftTree).props.onChange({ target: { value: 'zh' } })
+  draftTree = draftSuite.render()
+  assert.ok(textOf(draftTree).includes('界面语言'), 'explicit Chinese overrides an English system')
+  assert.equal(selects(draftTree)[0].props.value, 'steer', 'the unsaved draft survives the language switch')
+  assert.ok(textOf(draftTree).includes('未保存: Ctrl/Cmd+Enter = 换行 · Enter = 插话发送 · Shift+Enter = 排队发送 (保存后生效)'))
+  assert.deepEqual(fakeWindow.__dshEnterNewline.getStatus().language, {
+    preference: 'zh', resolved: 'zh', system: 'en',
+  })
+  pickLanguage(draftTree).props.onChange({ target: { value: 'en' } })
+  draftTree = draftSuite.render()
+  assert.ok(textOf(draftTree).includes('Unsaved: Ctrl/Cmd+Enter = Line break · Enter = Steer · Shift+Enter = Queue (applies after saving)'))
+  button(draftTree, 'Save').props.onClick()
+  draftTree = draftSuite.render()
+  assert.deepEqual(storedConfig(), {
+    preset: 'plugin',
+    bindings: { enter: 'steer', ctrlEnter: 'newline', shiftEnter: 'queue' },
+    disabled: { enter: false, ctrlEnter: false, shiftEnter: false },
+    extras: { enter: [], ctrlEnter: [], shiftEnter: [] },
+  }, 'saving after a language switch writes only the keymap to its document')
+  assert.equal(storage.get(LANGUAGE_KEY), 'en')
+  // Export/import remains the exact four-field keymap, and restoring plugin
+  // defaults does not reset the chosen interface language.
+  button(draftTree, 'Export').props.onClick()
+  draftTree = draftSuite.render()
+  const exportedWithLanguage = JSON.parse(elementsOf(draftTree, 'textarea')[0].props.value)
+  assert.deepEqual(Object.keys(exportedWithLanguage).sort(), ['bindings', 'disabled', 'extras', 'preset'])
+  assert.equal(Object.hasOwn(exportedWithLanguage, 'language'), false)
+  assert.equal(t.parseImportDocument(JSON.stringify(defaultConfig())).error, undefined, 'a keymap without a language field still imports')
+  elementsOf(draftTree, 'textarea')[0].props.onChange({ target: { value: JSON.stringify(defaultConfig()) } })
+  draftTree = draftSuite.render()
+  button(draftTree, 'Import').props.onClick()
+  draftTree = draftSuite.render()
+  assert.ok(textOf(draftTree).includes('Imported'))
+  assert.equal(pickLanguage(draftTree).props.value, 'en', 'importing a keymap leaves the interface language alone')
+  button(draftTree, 'Restore plugin default').props.onClick()
+  draftTree = draftSuite.render()
+  assert.ok(textOf(draftTree).includes('Interface language'), 'restoring defaults leaves the interface language alone')
+  assert.equal(storage.get(LANGUAGE_KEY), 'en')
+
+  // A reload restores an explicit choice even on another system language;
+  // a corrupt stored preference falls back to follow-system.
+  let restoredSuite = mountPage({ language: 'en', languages: ['zh-CN', 'en-US'] })
+  let restoredTree = restoredSuite.render()
+  assert.ok(textOf(restoredTree).includes('Interface language'))
+  assert.equal(pickLanguage(restoredTree).props.value, 'en')
+  assert.equal(storage.get(LANGUAGE_KEY), 'en', 'loading does not overwrite the saved preference')
+  let badPreferenceSuite = mountPage({ language: 'fr', languages: ['zh-CN'] })
+  let badPreferenceTree = badPreferenceSuite.render()
+  assert.ok(textOf(badPreferenceTree).includes('界面语言'))
+  assert.equal(pickLanguage(badPreferenceTree).props.value, 'system')
+
+  // Changing the system language drives follow-system live; explicit choices
+  // ignore that event.
+  let systemSuite = mountPage({ languages: ['zh-CN'] })
+  let systemTree = systemSuite.render()
+  assert.ok(textOf(systemTree).includes('界面语言'))
+  fakeWindow.navigator.languages = ['en-US', 'en']
+  fire('languagechange')
+  systemTree = systemSuite.render()
+  assert.ok(textOf(systemTree).includes('Interface language'), 'follow-system reacts to a system language change')
+  assert.equal(storage.has(LANGUAGE_KEY), false)
+  pickLanguage(systemTree).props.onChange({ target: { value: 'zh' } })
+  systemTree = systemSuite.render()
+  fakeWindow.navigator.languages = ['en-US', 'en']
+  fire('languagechange')
+  systemTree = systemSuite.render()
+  assert.ok(textOf(systemTree).includes('界面语言'), 'an explicit language ignores system changes')
+  assert.deepEqual(fakeWindow.__dshEnterNewline.getStatus().language, {
+    preference: 'zh', resolved: 'zh', system: 'en',
+  })
+
+  // Messages already on screen store translation keys, so a later language
+  // change re-renders them instead of leaving stale Chinese/English behind.
+  suite = mountPage()
+  tree = suite.render()
+  elementsOf(tree, 'textarea')[0].props.onChange({ target: { value: 'not json' } })
+  tree = suite.render()
+  button(tree, '导入').props.onClick()
+  tree = suite.render()
+  assert.ok(textOf(tree).includes(dict['io.badJson']))
+  pickLanguage(tree).props.onChange({ target: { value: 'en' } })
+  tree = suite.render()
+  assert.ok(textOf(tree).includes(en['io.badJson']), 'an existing import error switches language')
+  assert.equal(textOf(tree).includes(dict['io.badJson']), false)
+  elementsOf(tree, 'textarea')[0].props.onChange({ target: { value: JSON.stringify(defaultConfig()) } })
+  tree = suite.render()
+  button(tree, 'Import').props.onClick()
+  tree = suite.render()
+  assert.ok(textOf(tree).includes(en['io.imported']))
+  pickLanguage(tree).props.onChange({ target: { value: 'zh' } })
+  tree = suite.render()
+  assert.ok(textOf(tree).includes(dict['io.imported']), 'an existing import status switches language')
+  assert.equal(textOf(tree).includes(en['io.imported']), false)
+
+  // Async clipboard feedback uses the language active when it resolves.
+  let resolveCopy
+  const pendingClipboard = { writeText: () => new Promise(resolve => { resolveCopy = resolve }) }
+  let copySuite = mountPage({ clipboard: pendingClipboard })
+  let copyTree = copySuite.render()
+  button(copyTree, '复制').props.onClick()
+  pickLanguage(copyTree).props.onChange({ target: { value: 'en' } })
+  copyTree = copySuite.render()
+  assert.equal(textOf(copyTree).includes(dict['io.copied']), false, 'pending copy shows no stale success text')
+  resolveCopy()
+  await wait(0)
+  copyTree = copySuite.render()
+  assert.ok(textOf(copyTree).includes('Copied'), 'a late clipboard result uses the current language')
+  assert.equal(textOf(copyTree).includes(dict['io.copied']), false)
+
+  // Copying diagnostics succeeds without leaving a phantom error behind in
+  // the export/import area; its status also follows language changes.
+  let diagnosticSuite = mountPage({ clipboard: { writeText: async () => {} } })
+  let diagnosticTree = diagnosticSuite.render()
+  button(diagnosticTree, '复制诊断').props.onClick()
+  await wait(0)
+  diagnosticTree = diagnosticSuite.render()
+  assert.ok(textOf(diagnosticTree).includes(dict['io.copied']))
+  assert.equal(elementsOf(diagnosticTree, 'p').some(p => p.props.role === 'alert'), false)
+  pickLanguage(diagnosticTree).props.onChange({ target: { value: 'en' } })
+  diagnosticTree = diagnosticSuite.render()
+  assert.ok(textOf(diagnosticTree).includes('Copied'))
+
+  // Host persistence: a stored language is adopted as the source of truth;
+  // choosing another language writes exactly one coalesced language field op;
+  // an external change is adopted live without a write-back.
+  let hostLanguage = mountPage({
+    languages: ['zh-CN'],
+    host: { value: hostValue({ language: 'en' }), user: { language: 'en' } },
+  })
+  await wait(0)
+  let hostLanguageTree = hostLanguage.render()
+  assert.ok(textOf(hostLanguageTree).includes('Interface language'), 'the Host language is adopted on boot')
+  assert.equal(pickLanguage(hostLanguageTree).props.value, 'en')
+  assert.equal(storage.get(LANGUAGE_KEY), 'en', 'the Host language is mirrored into the browser cache')
+  assert.equal(hostLanguage.hostForm.calls.length, 0, 'adoption writes nothing')
+  assert.deepEqual(fakeWindow.__dshEnterNewline.getStatus().language, {
+    preference: 'en', resolved: 'en', system: 'zh',
+  })
+  assert.deepEqual(storedConfig(), defaultConfig(), 'language is stored separately from the exportable keymap')
+  pickLanguage(hostLanguageTree).props.onChange({ target: { value: 'zh' } })
+  hostLanguageTree = hostLanguage.render()
+  assert.ok(textOf(hostLanguageTree).includes('界面语言'))
+  assert.equal(hostLanguage.hostForm.calls.length, 0, 'the Host write is coalesced to a microtask')
+  await wait(0)
+  assert.equal(hostLanguage.hostForm.calls.length, 1, 'changing the language writes once')
+  const languageOps = hostLanguage.hostForm.calls.at(-1)
+  assert.deepEqual(languageOps.at(-1), { op: 'set', path: ['language'], value: 'zh' })
+  assert.deepEqual(
+    languageOps.map(op => op.path.join('.')),
+    ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras', 'language'],
+    'the same full-document mutation carries the language',
+  )
+  assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
+  assert.equal(hostLanguage.hostForm.snapshot.value.language, 'zh')
+  hostLanguage.hostForm.emit({
+    value: { ...hostLanguage.hostForm.snapshot.value, language: 'en' },
+    revision: hostLanguage.hostForm.snapshot.revision + 1,
+  })
+  hostLanguageTree = hostLanguage.render()
+  assert.ok(textOf(hostLanguageTree).includes('Interface language'), 'a language changed elsewhere is adopted live')
+  assert.equal(pickLanguage(hostLanguageTree).props.value, 'en')
+  assert.equal(storage.get(LANGUAGE_KEY), 'en')
+  assert.equal(hostLanguage.hostForm.calls.length, 1, 'adopting an external language does not write it back')
+
+  // A Host document written before 1.7.1 has no language field and resolves to
+  // follow-system without a migration or write.
+  let oldHostLanguage = mountPage({
+    languages: ['en-US', 'en'],
+    host: { value: hostValue(), user: { preset: 'plugin' } },
+  })
+  await wait(0)
+  let oldHostTree = oldHostLanguage.render()
+  assert.ok(textOf(oldHostTree).includes('Interface language'), 'an old Host document follows the English system by default')
+  assert.equal(pickLanguage(oldHostTree).props.value, 'system')
+  assert.equal(oldHostLanguage.hostForm.calls.length, 0, 'reading a pre-1.7.1 document writes nothing')
+  assert.equal(storage.get(LANGUAGE_KEY), 'system')
+  assert.deepEqual(fakeWindow.__dshEnterNewline.getStatus().language, {
+    preference: 'system', resolved: 'en', system: 'en',
+  })
+}
 
 // --- storage failure is reported, then cleared once writes work again ------
 // Runs last: it leaves the fake store's setItem swapped out for two renders.

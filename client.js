@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
     /** The highlight reaches the DOM only through this attribute. */
     const HIGHLIGHT_ATTR = 'aria-activedescendant'
     /** Package version exposed by the diagnostics API (`npm test` keeps it honest). */
-    const VERSION = '1.7.0'
+    const VERSION = '1.7.1'
     /** Mirrors DSH's own `composingUntil = Date.now() + 10`, with a 2ms margin. */
     const COMPOSITION_GRACE_MS = 12
     /** Replayed events, so the capture listener ignores its own dispatches. */
@@ -132,6 +132,10 @@ window.__ModuleLoader__.load({
     const LEGACY_BINDINGS_KEY = 'composer-enter-newline:bindings:v1'
     /** Pre-1.6 key holding only the preset; read once as a seed. */
     const LEGACY_PRESET_KEY = 'composer-enter-newline:preset'
+    /** This plugin's own interface-language preference ('system' | 'zh' | 'en'). */
+    const LANGUAGE_KEY = 'composer-enter-newline:language'
+    /** Selectable interface-language preferences, in display order. */
+    const LANGUAGE_OPTIONS = ['system', 'zh', 'en']
     /** Actions a gesture can perform in the plugin preset. */
     const ACTIONS = ['newline', 'steer', 'queue']
     /** Gestures the page configures, in display order. */
@@ -146,11 +150,47 @@ window.__ModuleLoader__.load({
     const DEFAULT_BINDINGS = Object.freeze({ enter: 'newline', ctrlEnter: 'steer', shiftEnter: 'queue' })
     /** Factory default: every original key stays on. */
     const DEFAULT_DISABLED = Object.freeze({ enter: false, ctrlEnter: false, shiftEnter: false })
+    /** Factory default: let the system language choose between Chinese and English. */
+    const DEFAULT_LANGUAGE = 'system'
     /**
      * chordMap value for an original key the user turned off. A unique object,
      * so no action string can ever be mistaken for it.
      */
     const DISABLED = Object.freeze({ disabled: true })
+
+    /**
+     * Keep one of the three supported interface-language preferences. Anything
+     * absent or hand-edited falls back to following the system.
+     * @param raw - a stored preference or a select value.
+     * @returns 'system', 'zh', or 'en'.
+     */
+    function normalizeLanguagePreference(raw) {
+      return LANGUAGE_OPTIONS.includes(raw) ? raw : DEFAULT_LANGUAGE
+    }
+
+    /**
+     * Resolve the plugin's language from the browser/OS language list. Only
+     * Chinese and English are shipped; the first supported primary tag wins,
+     * and every other language falls back to English.
+     * @param languages - ordered language tags, such as navigator.languages.
+     * @returns 'zh' or 'en'.
+     */
+    function resolveSystemLanguage(languages) {
+      let list = []
+      if (typeof languages === 'string') list = [languages]
+      else if (languages !== null && languages !== undefined) {
+        try {
+          list = Array.from(languages)
+        } catch { /* non-iterable input falls back to English */ }
+      }
+      for (const entry of list) {
+        if (typeof entry !== 'string') continue
+        const primary = entry.trim().toLowerCase().split(/[-_]/, 1)[0]
+        if (primary === 'zh') return 'zh'
+        if (primary === 'en') return 'en'
+      }
+      return 'en'
+    }
 
     /**
      * Keep only known gestures and actions, filling the rest from the defaults.
@@ -444,6 +484,8 @@ window.__ModuleLoader__.load({
     let disabled = { ...DEFAULT_DISABLED }
     /** Recorded chords that perform their row's action, in recording order. */
     let extras = emptyExtras()
+    /** Interface-language preference: follows the system unless explicitly set. */
+    let languagePreference = DEFAULT_LANGUAGE
     /** Canonical chord → action, or DISABLED. Rebuilt whenever the config changes. */
     let chordMap = new Map()
 
@@ -651,10 +693,40 @@ window.__ModuleLoader__.load({
       bindings = loaded.bindings
       disabled = loaded.disabled
       extras = loaded.extras
+      languagePreference = normalizeLanguagePreference(readStored(LANGUAGE_KEY))
       rebuildChordMap()
     }
 
     loadConfig()
+
+    /**
+     * The browser/OS language preferences, in priority order. Reading is
+     * defensive because embedded webviews may expose an incomplete navigator.
+     * @returns an array of language tags.
+     */
+    function browserSystemLanguages() {
+      try {
+        const nav = window.navigator
+        if (nav === null || nav === undefined) return []
+        if (nav.languages !== null && nav.languages !== undefined) {
+          const listed = Array.from(nav.languages).filter(tag => typeof tag === 'string')
+          if (listed.length > 0) return listed
+        }
+        return typeof nav.language === 'string' && nav.language !== '' ? [nav.language] : []
+      } catch {
+        return []
+      }
+    }
+
+    /** @returns 'zh' or 'en' according to the system language list. */
+    function systemLanguage() {
+      return resolveSystemLanguage(browserSystemLanguages())
+    }
+
+    /** @returns the language this plugin is showing right now. */
+    function activeLanguage() {
+      return languagePreference === DEFAULT_LANGUAGE ? systemLanguage() : languagePreference
+    }
 
     // --- side chat (dsh-better-sidebar) -------------------------------------
 
@@ -1074,15 +1146,23 @@ window.__ModuleLoader__.load({
       const next = hostConfigOf(snapshot.value)
       if (next === null) return
       const changed = !sameConfig(next, liveConfig())
+      const nextLanguage = normalizeLanguagePreference(snapshot.value.language)
+      const languageChanged = nextLanguage !== languagePreference
       preset = next.preset
       bindings = next.bindings
       disabled = next.disabled
       extras = next.extras
+      if (languageChanged) languagePreference = nextLanguage
       rebuildChordMap()
       persist(CONFIG_KEY, JSON.stringify(liveConfig()))
+      persist(LANGUAGE_KEY, languagePreference)
       if (changed) {
         console.info(LOG, 'Host settings adopted', liveConfig())
         reconcileSideChat()
+      }
+      if (languageChanged) {
+        console.info(LOG, 'interface language adopted', languagePreference)
+        refreshLanguageSurface()
       }
       notifyPage()
     }
@@ -1137,11 +1217,13 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Write the whole document to the Host, one field per path op.
+     * Write the whole document and language preference to the Host, one field
+     * per path op. The language stays outside the exportable keymap document.
      * @param target - the document to write; defaults to the live one.
+     * @param targetLanguage - the preference to write; defaults to the live one.
      * @returns whether the Host accepted the write.
      */
-    async function writeHost(target = liveConfig()) {
+    async function writeHost(target = liveConfig(), targetLanguage = languagePreference) {
       if (hostForm === null || hostStatus !== 'ready') return false
       hostPending += 1
       try {
@@ -1158,6 +1240,7 @@ window.__ModuleLoader__.load({
               shiftEnter: [...target.extras.shiftEnter],
             },
           },
+          { op: 'set', path: ['language'], value: normalizeLanguagePreference(targetLanguage) },
         ])
         hostRejected = accepted === false
         hostOffline = false
@@ -2805,6 +2888,11 @@ window.__ModuleLoader__.load({
         menuBlocks,
         host,
         hostRevision,
+        language: {
+          preference: languagePreference,
+          resolved: activeLanguage(),
+          system: systemLanguage(),
+        },
         storage: host === 'synced' ? 'host' : storageFailed ? 'volatile' : 'local',
         sideChat: {
           present: sideChatNamespace !== null || sideChatUnsupported,
@@ -2904,6 +2992,9 @@ window.__ModuleLoader__.load({
         'button.restoreDefault': '恢复插件预设',
         'button.discard': '放弃',
         'status.saved': '已保存',
+        'language.title': '界面语言',
+        'language.system': '跟随系统',
+        'language.hint': '跟随系统时，系统语言为中文则显示中文，其他情况显示英文',
         'error.noNewline': '至少要有一个按键用于换行, 否则草稿无法换行',
         'error.allNewline': '所有可用按键都设为换行, 将无法用键盘发送草稿',
         'error.action': '有按键的动作无效, 请重新选择',
@@ -2946,8 +3037,8 @@ window.__ModuleLoader__.load({
         'sideChat.missing': 'dsh-better-sidebar was not found; install and enable it to see its submit key here.',
         'sideChat.loading': 'Reading the side card settings…',
         'sideChat.unsupported': 'dsh-better-sidebar 0.34+ now uses the official side chat on DSH\'s host composer and no longer has its own submit-key setting; this plugin\'s key map applies to that composer directly.',
-        'sideChat.mode.enter': 'Side-chat submit key: Enter sends · Shift+Enter breaks the line (read-only, always the side card\'s own setting)',
-        'sideChat.mode.modEnter': 'Side-chat submit key: Ctrl/Cmd+Enter sends · Enter and Shift+Enter break the line (read-only, always the side card\'s own setting)',
+        'sideChat.mode.enter': 'Side-chat submit key: Enter sends · Shift+Enter breaks the line',
+        'sideChat.mode.modEnter': 'Side-chat submit key: Ctrl/Cmd+Enter sends · Enter and Shift+Enter break the line',
         'sideChat.follow': 'Follow this plugin\'s mapping',
         'sideChat.limit': 'The side card supports only send / line break in this version, so Shift+Enter keeps its behavior.',
         'sideChat.synced': 'Synced',
@@ -2960,7 +3051,7 @@ window.__ModuleLoader__.load({
         'shortcuts.hint': 'New extra keys are also checked against official DSH shortcuts; existing extras are not re-checked — record them again to check.',
         'shortcuts.jump': 'Click to open plugin settings',
         'storage.volatile': 'Browser storage is unavailable; this setting only lasts for this session.',
-        'storage.host': 'Synced to the Host settings document: every browser on this profile shares it.',
+        'storage.host': 'Synced to the Host settings document: the desktop app and every browser on this profile share it.',
         'storage.localOnly': 'This browser only: Host settings are unavailable, so the configuration stays in local storage.',
         'storage.hostWaiting': 'Reading the Host settings; this browser\'s local configuration applies until they arrive.',
         'storage.hostRejected': 'The Host refused the write; the change is only saved in this browser. Save again to retry.',
@@ -2979,6 +3070,9 @@ window.__ModuleLoader__.load({
         'button.restoreDefault': 'Restore plugin default',
         'button.discard': 'Discard',
         'status.saved': 'Saved',
+        'language.title': 'Interface language',
+        'language.system': 'Follow system',
+        'language.hint': 'When following the system, the plugin uses Chinese if the system language is Chinese, and English otherwise.',
         'error.noNewline': 'At least one key must insert a line break, or the draft can never break a line.',
         'error.allNewline': 'Every available key inserts a line break, so the draft could never be sent from the keyboard.',
         'error.action': 'One key has an invalid action; pick an action again.',
@@ -2998,6 +3092,75 @@ window.__ModuleLoader__.load({
         'row.ctrlEnter': 'Ctrl/Cmd+Enter',
         'row.shiftEnter': 'Shift+Enter',
       },
+    }
+
+    /**
+     * Re-publish this plugin's unchanged dictionaries. The official locale
+     * service advances its revision on registration, which lets the settings
+     * navigation recompute this plugin's label while the rest of DSH keeps
+     * its own active language.
+     */
+    let reregisterLocaleDictionaries = null
+
+    /**
+     * Translate one key using this plugin's own language preference. The
+     * official namespace dictionaries stay registered for DSH, but explicit
+     * Chinese/English choices must be independent of the host's UI language.
+     * @param key - dictionary key.
+     * @param params - optional `{name}` interpolation values.
+     * @returns the localized string, falling back to English.
+     */
+    function translate(key, params) {
+      const dictionary = DICT[activeLanguage()] ?? DICT.en
+      const template = dictionary[key] ?? DICT.en[key] ?? key
+      if (params === null || params === undefined) return template
+      return template.replace(/\{(\w+)\}/g, (match, name) =>
+        (params[name] === undefined ? match : String(params[name])))
+    }
+
+    /**
+     * Refresh every surface that caches localized text: the slot renderer
+     * (via the locale revision), the official shortcut jump label and its
+     * read-only summary. The settings page itself re-renders via notifyPage.
+     */
+    function refreshLanguageSurface() {
+      if (reregisterLocaleDictionaries !== null) {
+        try {
+          reregisterLocaleDictionaries()
+        } catch (error) {
+          console.debug(LOG, 'interface language refresh failed', error)
+        }
+      }
+      if (shortcutT !== null) {
+        // The shortcut registry snapshots label() when a command registers,
+        // so re-register this one command to publish its new localized label.
+        if (jumpCommandRegistered) removeJumpCommand()
+        configureShortcutSurface()
+      }
+    }
+
+    /**
+     * Choose the plugin's interface language. The preference applies and is
+     * cached immediately, then follows the same coalesced Host write path as
+     * the keymap. Export/import documents deliberately do not include it.
+     * @param next - 'system' | 'zh' | 'en'.
+     */
+    function setLanguagePreference(next) {
+      const normalized = normalizeLanguagePreference(next)
+      if (normalized === languagePreference) return
+      const previousActive = activeLanguage()
+      languagePreference = normalized
+      persist(LANGUAGE_KEY, normalized)
+      if (previousActive !== activeLanguage()) refreshLanguageSurface()
+      scheduleHostWrite()
+      notifyPage()
+    }
+
+    /** Re-resolve "follow system" when the browser reports a language change. */
+    function onSystemLanguageChange() {
+      if (languagePreference !== DEFAULT_LANGUAGE) return
+      refreshLanguageSurface()
+      notifyPage()
     }
 
     /** Gestures in display order, with the option list every row shares. */
@@ -3373,6 +3536,43 @@ window.__ModuleLoader__.load({
         gap: '8px',
         marginTop: '8px',
       },
+      languageRow: {
+        display: 'flex',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: '8px 12px',
+        marginTop: '18px',
+      },
+      languageLabel: {
+        flex: '1 1 auto',
+        margin: '0',
+        fontSize: '13px',
+        fontWeight: '600',
+        lineHeight: '20px',
+        color: 'var(--dsw-alias-label-primary)',
+        cursor: 'pointer',
+      },
+      languageSelect: {
+        flex: 'none',
+        minWidth: '168px',
+        height: '32px',
+        marginLeft: 'auto',
+        padding: '0 10px',
+        border: 'none',
+        borderRadius: 'var(--dsw-radius-md)',
+        background: 'var(--dsw-alias-bg-module-platform)',
+        color: 'var(--dsw-alias-label-primary)',
+        font: 'inherit',
+        fontSize: '13px',
+        lineHeight: '20px',
+        cursor: 'pointer',
+      },
+      languageHint: {
+        margin: '8px 0 0',
+        fontSize: '12px',
+        lineHeight: '18px',
+        color: 'var(--dsw-alias-label-tertiary)',
+      },
     }
 
     /**
@@ -3521,11 +3721,13 @@ window.__ModuleLoader__.load({
     /**
      * The Settings page: preset cards, the one-line effective summary, gesture
      * selects, Restore plugin default / Discard / Save, self-check, and
-     * export/import.
-     * @param props - slot props; `t` is bound to this plugin's namespace.
+     * export/import and the plugin's interface-language selector.
      * @returns the section content.
      */
-    function SettingsPage({ t }) {
+    function SettingsPage() {
+      // Read through this plugin's own preference rather than the slot's host
+      // translator, so choosing a language here leaves the rest of DSH alone.
+      const t = translate
       // The draft is the whole document minus the preset: the preset switch
       // applies immediately (it is the "hand every key back" panic button), so
       // only the mapping is a draft waiting for Save.
@@ -3537,8 +3739,10 @@ window.__ModuleLoader__.load({
       const [armed, setArmed] = useState(null)
       const [saved, setSaved] = useState(false)
       const [ioText, setIoText] = useState('')
-      const [ioStatus, setIoStatus] = useState('')
-      const [ioError, setIoError] = useState('')
+      // Store translation keys, not already-translated text: a status left on
+      // screen when the interface language changes must switch with the page.
+      const [ioStatus, setIoStatus] = useState(null)
+      const [ioError, setIoError] = useState(null)
       // The side card writes its own settings, so this page cannot learn about
       // a change from its own state: it re-renders on the sync store instead.
       const [, setPageTick] = useState(0)
@@ -3698,8 +3902,8 @@ window.__ModuleLoader__.load({
         setRowError(null)
         setRowWarning(null)
         setSaved(true)
-        setIoStatus('')
-        setIoError('')
+        setIoStatus(null)
+        setIoError(null)
       }
 
       const save = () => {
@@ -3725,28 +3929,28 @@ window.__ModuleLoader__.load({
         setPresetDraft(preset)
         setError(null)
         setSaved(false)
-        setIoStatus('')
-        setIoError('')
+        setIoStatus(null)
+        setIoError(null)
       }
 
       const exportDoc = () => {
         setIoText(buildExportDocument())
-        setIoStatus('')
-        setIoError('')
+        setIoStatus(null)
+        setIoError(null)
       }
 
       const copyDoc = () => {
         const text = buildExportDocument()
         setIoText(text)
-        const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+        const clipboard = window.navigator?.clipboard
         if (clipboard === undefined || typeof clipboard.writeText !== 'function') {
-          setIoError(t('io.copyFailed'))
-          setIoStatus('')
+          setIoError('io.copyFailed')
+          setIoStatus(null)
           return
         }
         clipboard.writeText(text).then(
-          () => { setIoError(''); setIoStatus(t('io.copied')) },
-          () => { setIoError(t('io.copyFailed')); setIoStatus('') },
+          () => { setIoError(null); setIoStatus('io.copied') },
+          () => { setIoError('io.copyFailed'); setIoStatus(null) },
         )
       }
 
@@ -3754,8 +3958,8 @@ window.__ModuleLoader__.load({
         disarm()
         const result = parseImportDocument(ioText)
         if (result.error !== undefined) {
-          setIoError(t(result.error))
-          setIoStatus('')
+          setIoError(result.error)
+          setIoStatus(null)
           return
         }
         applyConfig(result.config)
@@ -3765,8 +3969,8 @@ window.__ModuleLoader__.load({
         setRowError(null)
         setRowWarning(null)
         setSaved(false)
-        setIoError('')
-        setIoStatus(t('io.imported'))
+        setIoError(null)
+        setIoStatus('io.imported')
       }
 
       // The same snapshot the console API returns: one click for bug reports.
@@ -3774,16 +3978,16 @@ window.__ModuleLoader__.load({
       // be selected and copied by hand.
       const copyDiagnostics = () => {
         const text = inspect()
-        const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+        const clipboard = window.navigator?.clipboard
         if (clipboard === undefined || typeof clipboard.writeText !== 'function') {
           setIoText(text)
-          setIoError(t('io.copyFailed'))
-          setIoStatus('')
+          setIoError('io.copyFailed')
+          setIoStatus(null)
           return
         }
         clipboard.writeText(text).then(
-          () => { setError(''); setIoError(''); setIoStatus(t('io.copied')) },
-          () => { setIoText(text); setIoError(t('io.copyFailed')); setIoStatus('') },
+          () => { setError(null); setIoError(null); setIoStatus('io.copied') },
+          () => { setIoText(text); setIoError('io.copyFailed'); setIoStatus(null) },
         )
       }
 
@@ -3902,8 +4106,8 @@ window.__ModuleLoader__.load({
           'aria-label': t('io.title'),
           onChange: (event) => {
             setIoText(event.target.value)
-            setIoStatus('')
-            setIoError('')
+            setIoStatus(null)
+            setIoError(null)
           },
         }),
         h('div', { style: STYLE.ioButtons },
@@ -3922,8 +4126,22 @@ window.__ModuleLoader__.load({
             style: { ...STYLE.smallButton, ...STYLE.secondary },
             onClick: importDoc,
           }, t('io.import')),
-          ioStatus === '' ? null : h('span', { style: STYLE.status, role: 'status' }, ioStatus)),
-        ioError === '' ? null : h('p', { style: STYLE.error }, ioError))
+          ioStatus === null ? null : h('span', { style: STYLE.status, role: 'status' }, t(ioStatus))),
+        ioError === null ? null : h('p', { style: STYLE.error, role: 'alert' }, t(ioError)),
+        h('div', { style: STYLE.languageRow },
+          h('label', {
+            htmlFor: 'composer-enter-newline-language',
+            style: STYLE.languageLabel,
+          }, t('language.title')),
+          h('select', {
+            id: 'composer-enter-newline-language',
+            style: STYLE.languageSelect,
+            value: languagePreference,
+            'aria-label': t('language.title'),
+            onChange: (event) => { setLanguagePreference(event.target.value) },
+          }, LANGUAGE_OPTIONS.map(option => h('option', { key: option, value: option },
+            option === 'system' ? t('language.system') : option === 'zh' ? '中文' : 'English')))),
+        h('p', { style: STYLE.languageHint }, t('language.hint')))
     }
 
     /**
@@ -3955,6 +4173,9 @@ window.__ModuleLoader__.load({
       __test: {
         DEFAULT_BINDINGS, DEFAULT_DISABLED, GESTURES, ORIGINAL_CHORDS, VERSION,
         CONFIG_KEY, LEGACY_BINDINGS_KEY, LEGACY_PRESET_KEY, SIDE_CHAT_KEY, HOST_NS, DISABLED,
+        LANGUAGE_KEY, LANGUAGE_OPTIONS, DEFAULT_LANGUAGE,
+        normalizeLanguagePreference, resolveSystemLanguage, activeLanguage, systemLanguage,
+        setLanguagePreference, translate,
         normalizeBindings, sameBindings, normalizeConfig, sameConfig, sameParts,
         validateConfig, defaultConfig, copyConfig,
         chordOf, canonicalChord, parseChord, formatChord, chordProblem, chordWarning, ownerIn,
@@ -4034,8 +4255,24 @@ window.__ModuleLoader__.load({
           }
         }, 'composer-enter-newline: settings subscriptions')
 
-        ctx.effect(() => ctx.locale.register(NS, DICT), 'composer-enter-newline: dictionaries')
-        const t = ctx.locale.bind(NS)
+        ctx.effect(() => {
+          let release = ctx.locale.register(NS, DICT)
+          reregisterLocaleDictionaries = () => {
+            release()
+            release = ctx.locale.register(NS, DICT)
+          }
+          return () => {
+            reregisterLocaleDictionaries = null
+            release()
+          }
+        }, 'composer-enter-newline: dictionaries')
+
+        ctx.effect(() => {
+          window.addEventListener('languagechange', onSystemLanguageChange)
+          return () => { window.removeEventListener('languagechange', onSystemLanguageChange) }
+        }, 'composer-enter-newline: system language')
+
+        const t = translate
         shortcutT = t
 
         // Both the browser console and the Settings page read this object; it
@@ -4047,7 +4284,13 @@ window.__ModuleLoader__.load({
           }
         }, 'composer-enter-newline: diagnostics')
 
-        console.info(LOG, 'active', { preset, bindings: { ...bindings }, disabled: { ...disabled }, extras: liveConfig().extras })
+        console.info(LOG, 'active', {
+          preset,
+          bindings: { ...bindings },
+          disabled: { ...disabled },
+          extras: liveConfig().extras,
+          language: { preference: languagePreference, resolved: activeLanguage() },
+        })
 
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
