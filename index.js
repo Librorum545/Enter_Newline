@@ -38,6 +38,77 @@ const ACTIONS = ['newline', 'steer', 'queue']
 const LANGUAGES = ['system', 'zh', 'en']
 /** Directory holding this module, for the profile-link match. */
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url))
+/** The changelog shipped beside this Host half. */
+const CHANGELOG_NAME = 'CHANGELOG.md'
+/** Authenticated, read-only route reporting this one installed file. */
+export const CHANGELOG_ROUTE = '/dsh-enter-newline/changelog'
+
+/**
+ * Locate the one changelog that belongs to this installed Host module.
+ * The path is resolved by the Host, never supplied by the caller. When the
+ * file exists, its real path is reported so the preview and the desktop reveal
+ * address the same installed copy.
+ * @returns `{ available: boolean, path: string }`.
+ */
+function changelogLocation() {
+  const candidate = path.join(SELF_DIR, CHANGELOG_NAME)
+  try {
+    // .native resolves Windows junctions/symlinks too, so a `link:` mount
+    // reports the repository copy rather than its profile symlink spelling.
+    const resolved = (typeof fs.realpathSync.native === 'function'
+      ? fs.realpathSync.native
+      : fs.realpathSync)(candidate)
+    if (!fs.statSync(resolved).isFile()) return { available: false, path: candidate }
+    return { available: true, path: resolved }
+  } catch {
+    return { available: false, path: candidate }
+  }
+}
+
+/**
+ * Adopt the optional Host web server. A Host without one (or with a colliding
+ * route) keeps loading its settings half unchanged.
+ * @param scope - the injected scope that owns the webServer service.
+ */
+function registerChangelogRoute(scope) {
+  let webServer
+  try {
+    webServer = scope?.webServer ?? (typeof scope?.get === 'function' ? scope.get('webServer') : undefined)
+  } catch {
+    webServer = undefined
+  }
+  if (webServer === null || webServer === undefined || typeof webServer.register !== 'function') return
+  let dispose
+  try {
+    dispose = webServer.register({
+      kind: 'exact',
+      path: CHANGELOG_ROUTE,
+      auth: 'required',
+      // A Fetch-style resource keeps the route read-only: only GET/HEAD reach it.
+      resource: (request, peer) => {
+        if (peer?.principal?.kind !== 'owner') {
+          return Response.json({ error: 'forbidden' }, { status: 403, headers: { 'cache-control': 'no-store' } })
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return new Response(null, { status: 405, headers: { allow: 'GET, HEAD', 'cache-control': 'no-store' } })
+        }
+        return Response.json(changelogLocation(), { headers: { 'cache-control': 'no-store' } })
+      },
+    })
+  } catch {
+    return
+  }
+  if (typeof dispose !== 'function') return
+  try {
+    if (typeof scope.effect === 'function') {
+      scope.effect(() => dispose, 'dsh-enter-newline: changelog location route')
+    } else {
+      dispose()
+    }
+  } catch {
+    try { dispose() } catch { /* the Host is already tearing the route down */ }
+  }
+}
 
 /** @returns the resolved path, or null when it does not exist. */
 function realPath(target) {
@@ -148,6 +219,10 @@ export function apply(ctx) {
   // stays in the settings document (readable and hand-editable); only the
   // generated page is turned off.
   if (typeof ctx.inject !== 'function') return
+  // Optional Host capability: older Hosts without a web server (or without
+  // this service in their composition) simply keep the two local actions
+  // unavailable in the browser half.
+  ctx.inject(['webServer'], (scope) => { registerChangelogRoute(scope) })
   ctx.inject(['settings'], (scope) => {
     const settings = scope?.settings
     if (typeof settings?.configure !== 'function') return

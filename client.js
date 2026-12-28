@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
     /** The highlight reaches the DOM only through this attribute. */
     const HIGHLIGHT_ATTR = 'aria-activedescendant'
     /** Package version exposed by the diagnostics API (`npm test` keeps it honest). */
-    const VERSION = '1.7.1'
+    const VERSION = '1.7.2'
     /** Mirrors DSH's own `composingUntil = Date.now() + 10`, with a 2ms margin. */
     const COMPOSITION_GRACE_MS = 12
     /** Replayed events, so the capture listener ignores its own dispatches. */
@@ -794,6 +794,203 @@ window.__ModuleLoader__.load({
       }
       // Host adoption, write settlement and service teardown all end here.
       configureShortcutSurface()
+    }
+
+    // --- project header & changelog location --------------------------------
+
+    /** Public project pages shown in the settings header. */
+    const GITHUB_URL = 'https://github.com/Librorum545/Enter_Newline'
+    const NPM_URL = 'https://www.npmjs.com/package/dsh-enter-newline'
+    /** Root- and document-relative authenticated Host route for CHANGELOG.md. */
+    const CHANGELOG_ROUTE = '/dsh-enter-newline/changelog'
+    const CHANGELOG_FETCH_ROUTE = CHANGELOG_ROUTE.slice(1)
+    /** Tooltip id shared by the folder button and its hover/focus hint. */
+    const REVEAL_HINT_ID = 'composer-enter-newline-reveal-hint'
+    /** Host-reported location of this installation's changelog. */
+    let changelogInfo = { phase: 'idle', available: false, path: null, failure: null }
+    let changelogQuery = 0
+    /** Optional official services; absent or older Hosts degrade locally. */
+    let sidebarRightService = null
+    let sidebarRightSubscription = null
+    let desktopFilesService = null
+    let desktopStatus = 'missing'
+    let desktopQuery = 0
+    /** True while one official reveal request is still unanswered. */
+    let revealInFlight = false
+    /** Set by the mounted settings page so Escape can dismiss the hover hint. */
+    let dismissRevealHint = null
+
+    /**
+     * @returns the session currently mounted in the official right sidebar,
+     * or null when there is none (or this DSH version has no such service).
+     */
+    function mountedSessionId() {
+      if (sidebarRightService === null) return null
+      try {
+        const id = sidebarRightService.mounted?.getSnapshot?.()
+        return typeof id === 'string' && id !== '' ? id : null
+      } catch {
+        return null
+      }
+    }
+
+    /**
+     * Build the official session-scoped file resource address for a Host path.
+     * This mirrors DSH's public `dsh-resource://file/session/…` grammar; the
+     * absolute path itself always comes from the Host, never from the browser.
+     * @param sessionId - the mounted Session that authorizes the read.
+     * @param filePath - the absolute Host path reported for CHANGELOG.md.
+     * @returns the resource address requested from the official sidebar.
+     */
+    function sessionFileAddress(sessionId, filePath) {
+      const encodeSegment = segment => encodeURIComponent(segment).replace(/%3A/gi, ':')
+      const normalized = String(filePath).replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+      const encodedPath = normalized.split('/').map(encodeSegment).join('/')
+      return `dsh-resource://file/session/${encodeSegment(String(sessionId))}/${encodedPath}`
+    }
+
+    /**
+     * Ask the Host half where this installation's CHANGELOG.md is and whether
+     * it exists. Only that one file is reported; the route takes no path input.
+     */
+    function refreshChangelogInfo() {
+      const query = ++changelogQuery
+      const fetchImpl = typeof window.fetch === 'function' ? window.fetch.bind(window) : null
+      if (fetchImpl === null) {
+        changelogInfo = { phase: 'unavailable', available: false, path: null, failure: 'unsupported' }
+        notifyPage()
+        return
+      }
+      if (changelogInfo.phase !== 'ready' && changelogInfo.phase !== 'missing') {
+        changelogInfo = { phase: 'loading', available: false, path: null, failure: null }
+        notifyPage()
+      }
+      Promise.resolve()
+        .then(() => fetchImpl(CHANGELOG_FETCH_ROUTE, {
+          method: 'GET',
+          headers: { accept: 'application/json' },
+          credentials: 'same-origin',
+          cache: 'no-store',
+        }))
+        .then(async (response) => {
+          if (query !== changelogQuery) return
+          if (response === null || response === undefined || response.ok !== true) {
+            changelogInfo = { phase: 'unavailable', available: false, path: null, failure: 'host' }
+            return
+          }
+          let payload = null
+          try {
+            payload = await response.json()
+          } catch {
+            payload = null
+          }
+          if (query !== changelogQuery) return
+          if (payload === null || typeof payload !== 'object'
+            || typeof payload.available !== 'boolean' || typeof payload.path !== 'string'
+            || payload.path.trim() === '') {
+            changelogInfo = { phase: 'unavailable', available: false, path: null, failure: 'host' }
+            return
+          }
+          changelogInfo = payload.available
+            ? { phase: 'ready', available: true, path: payload.path, failure: null }
+            : { phase: 'missing', available: false, path: null, failure: 'missing' }
+        })
+        .catch(() => {
+          if (query === changelogQuery) {
+            changelogInfo = { phase: 'unavailable', available: false, path: null, failure: 'network' }
+          }
+        })
+        .finally(() => {
+          if (query === changelogQuery) notifyPage()
+        })
+    }
+
+    /** Check the optional official desktop opener before enabling reveal. */
+    function readDesktopAvailability() {
+      const service = desktopFilesService
+      if (service === null || typeof service.canOpen !== 'function') {
+        desktopStatus = 'missing'
+        notifyPage()
+        return
+      }
+      const query = ++desktopQuery
+      desktopStatus = 'checking'
+      notifyPage()
+      Promise.resolve()
+        .then(() => service.canOpen())
+        .then((result) => {
+          if (query !== desktopQuery || desktopFilesService !== service) return
+          if (result === true || (result !== null && typeof result === 'object' && result.ok === true && result.value === true)) {
+            desktopStatus = 'available'
+          } else if (result !== null && typeof result === 'object' && result.ok === true) {
+            desktopStatus = 'unsupported'
+          } else {
+            desktopStatus = 'unreachable'
+          }
+          notifyPage()
+        }, () => {
+          if (query !== desktopQuery || desktopFilesService !== service) return
+          desktopStatus = 'unreachable'
+          notifyPage()
+        })
+    }
+
+    /**
+     * Follow the optional official right-sidebar navigation service.
+     * @param service - `ctx.sidebarRight`, when this DSH provides it.
+     * @returns a release callback that detaches only this adoption.
+     */
+    function attachSidebarRight(service) {
+      if (service === null || service === undefined || typeof service.openResource !== 'function') return () => {}
+      if (sidebarRightService !== null && sidebarRightService !== service) detachSidebarRight()
+      sidebarRightService = service
+      if (sidebarRightSubscription === null && typeof service.mounted?.subscribe === 'function') {
+        try {
+          const stop = service.mounted.subscribe(() => { notifyPage() })
+          if (typeof stop === 'function') sidebarRightSubscription = stop
+        } catch {
+          sidebarRightSubscription = null
+        }
+      }
+      notifyPage()
+      return () => {
+        if (sidebarRightService !== service) return
+        detachSidebarRight()
+      }
+    }
+
+    /** Forget the right-sidebar service; the preview action becomes unavailable. */
+    function detachSidebarRight() {
+      if (sidebarRightSubscription !== null) {
+        try { sidebarRightSubscription() } catch { /* already released */ }
+        sidebarRightSubscription = null
+      }
+      sidebarRightService = null
+      notifyPage()
+    }
+
+    /**
+     * Follow the optional official Host desktop file service.
+     * @param service - `ctx.remote.desktopFiles`, when this DSH provides it.
+     * @returns a release callback that detaches only this adoption.
+     */
+    function attachDesktopFiles(service) {
+      if (service === null || service === undefined || typeof service.open !== 'function') return () => {}
+      if (desktopFilesService !== null && desktopFilesService !== service) detachDesktopFiles()
+      desktopFilesService = service
+      readDesktopAvailability()
+      return () => {
+        if (desktopFilesService !== service) return
+        detachDesktopFiles()
+      }
+    }
+
+    /** Forget the desktop opener and its pending capability query. */
+    function detachDesktopFiles() {
+      desktopQuery += 1
+      desktopFilesService = null
+      desktopStatus = 'missing'
+      notifyPage()
     }
 
     /** @returns whether the follow switch was persisted on. */
@@ -1570,6 +1767,9 @@ window.__ModuleLoader__.load({
      */
     function onKeyDown(event) {
       if (replayed.has(event)) return
+      // Escape also dismisses the folder hint, including while the pointer
+      // merely hovers the button and the button has no keyboard focus.
+      if (event.key === 'Escape' && dismissRevealHint !== null) dismissRevealHint()
       // The recorder owns the keyboard while a chord is being captured: nothing
       // may reach the page, and the plugin's own decisions wait until it ends.
       if (recording !== null) return
@@ -2939,6 +3139,28 @@ window.__ModuleLoader__.load({
       zh: {
         'nav': 'Enter 换行',
         'page.title': 'Enter 换行',
+        'project.info': '项目信息',
+        'project.github': 'GitHub',
+        'project.githubLink': '打开 GitHub 仓库',
+        'project.npm': 'npm',
+        'project.npmLink': '打开 npm 软件包页面',
+        'project.changelog': '变更日志',
+        'project.reveal': '在文件夹显示',
+        'changelog.reason.loading': '正在读取变更日志的位置…',
+        'changelog.reason.missing': '当前安装中未找到 CHANGELOG.md，无法打开或定位变更日志',
+        'changelog.reason.hostUnavailable': 'Host 未提供变更日志位置查询，无法打开或定位变更日志',
+        'changelog.reason.hostOffline': '无法连接 Host 读取变更日志位置，请确认 Host 正在运行',
+        'changelog.reason.previewUnavailable': '当前 DSH 未提供官方文件预览，无法打开变更日志',
+        'changelog.reason.noSession': '当前没有已挂载的会话，无法打开官方文件预览',
+        'changelog.reason.closeUnavailable': '当前设置页无法在打开预览后收起，无法打开变更日志',
+        'changelog.reason.desktopMissing': '当前 DSH 版本不提供桌面文件定位能力，无法在文件夹显示',
+        'changelog.reason.desktopChecking': '正在检查桌面文件定位能力…',
+        'changelog.reason.desktopUnsupported': '当前 Host 桌面不支持在文件资源管理器中显示文件',
+        'changelog.reason.desktopUnreachable': '无法确认 Host 的桌面文件定位能力，请稍后重试',
+        'changelog.previewFailed': '无法打开官方文件预览，请确认 DSH 的预览与读取服务可用',
+        'changelog.closeFailed': '预览已请求打开，但设置面板无法收起；请手动关闭设置查看',
+        'changelog.revealFailed': '无法在文件夹显示，请确认文件存在且 Host 仍在线后重试',
+        'changelog.revealing': '正在打开文件夹…',
         'action.newline': '换行',
         'action.steer': '插话发送',
         'action.queue': '排队发送',
@@ -3017,6 +3239,28 @@ window.__ModuleLoader__.load({
       en: {
         'nav': 'Enter newline',
         'page.title': 'Enter newline',
+        'project.info': 'Project information',
+        'project.github': 'GitHub',
+        'project.githubLink': 'Open the GitHub repository',
+        'project.npm': 'npm',
+        'project.npmLink': 'Open the npm package page',
+        'project.changelog': 'Changelog',
+        'project.reveal': 'Show in folder',
+        'changelog.reason.loading': 'Locating the changelog…',
+        'changelog.reason.missing': 'CHANGELOG.md was not found in this installation, so the changelog cannot be opened or located.',
+        'changelog.reason.hostUnavailable': 'The Host does not provide the changelog location, so the changelog cannot be opened or located.',
+        'changelog.reason.hostOffline': 'Could not reach the Host to locate the changelog. Check that the Host is running.',
+        'changelog.reason.previewUnavailable': 'This DSH version does not provide the official file preview, so the changelog cannot be opened.',
+        'changelog.reason.noSession': 'No session is mounted, so the official file preview cannot be opened.',
+        'changelog.reason.closeUnavailable': 'This settings page cannot close to show the preview, so the changelog cannot be opened.',
+        'changelog.reason.desktopMissing': 'This DSH version does not provide desktop file location, so the file cannot be shown in its folder.',
+        'changelog.reason.desktopChecking': 'Checking desktop file location…',
+        'changelog.reason.desktopUnsupported': 'The Host desktop cannot show files in its file manager.',
+        'changelog.reason.desktopUnreachable': 'Could not confirm the Host desktop file location capability. Try again shortly.',
+        'changelog.previewFailed': 'Could not open the official file preview. Check that DSH preview and file-read services are available.',
+        'changelog.closeFailed': 'The preview was requested, but the settings panel could not close; close settings manually to view it.',
+        'changelog.revealFailed': 'Could not show the file in its folder. Check that the file exists and the Host is still connected, then try again.',
+        'changelog.revealing': 'Opening the folder…',
         'action.newline': 'Line break',
         'action.steer': 'Steer',
         'action.queue': 'Queue',
@@ -3184,6 +3428,158 @@ window.__ModuleLoader__.load({
         fontWeight: '600',
         lineHeight: '26px',
         color: 'var(--dsw-alias-label-primary)',
+        flex: 'none',
+        whiteSpace: 'nowrap',
+      },
+      pageHeader: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px',
+      },
+      headerRow: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        flexWrap: 'wrap',
+        columnGap: '12px',
+        rowGap: '8px',
+      },
+      projectGroup: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'flex-end',
+        flexWrap: 'wrap',
+        gap: '6px 8px',
+        marginLeft: 'auto',
+        minWidth: 0,
+        flex: '0 1 auto',
+      },
+      projectCapsule: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: '4px',
+        flex: 'none',
+        height: '24px',
+        padding: '0 8px',
+        boxSizing: 'border-box',
+        border: '0.5px solid var(--dsw-alias-border-l2)',
+        borderRadius: 'var(--dsw-radius-md)',
+        background: 'var(--dsw-alias-bg-module-platform)',
+        color: 'var(--dsw-alias-label-secondary)',
+        fontFamily: 'inherit',
+        fontSize: '12px',
+        fontWeight: 400,
+        lineHeight: '18px',
+        textDecoration: 'none',
+        whiteSpace: 'nowrap',
+        cursor: 'pointer',
+        outline: 'none',
+      },
+      projectCapsuleHot: {
+        color: 'var(--dsw-alias-label-primary)',
+        background: 'var(--dsw-alias-interactive-bg-hover)',
+      },
+      projectCapsuleFocus: {
+        outline: '1.5px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary))',
+        outlineOffset: '1px',
+      },
+      projectSegmented: {
+        display: 'inline-flex',
+        alignItems: 'stretch',
+        flex: 'none',
+        height: '24px',
+        boxSizing: 'border-box',
+        border: '0.5px solid var(--dsw-alias-border-l2)',
+        borderRadius: 'var(--dsw-radius-md)',
+        background: 'var(--dsw-alias-bg-module-platform)',
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+      },
+      projectSegment: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: '4px',
+        flex: 'none',
+        height: '100%',
+        margin: '0',
+        padding: '0 8px',
+        boxSizing: 'border-box',
+        border: 'none',
+        borderRadius: '0',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-secondary)',
+        fontFamily: 'inherit',
+        fontSize: '12px',
+        fontWeight: 400,
+        lineHeight: '18px',
+        whiteSpace: 'nowrap',
+        cursor: 'pointer',
+        outline: 'none',
+      },
+      projectSegmentReveal: {
+        padding: '0 7px',
+        borderLeft: '0.5px solid var(--dsw-alias-border-l2)',
+      },
+      projectSegmentHot: {
+        color: 'var(--dsw-alias-label-primary)',
+        background: 'var(--dsw-alias-interactive-bg-hover)',
+      },
+      projectSegmentFocus: {
+        outline: '1.5px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary))',
+        outlineOffset: '-2px',
+      },
+      projectSegmentDisabled: {
+        color: 'var(--dsw-alias-label-tertiary)',
+        background: 'transparent',
+        cursor: 'default',
+      },
+      projectVersion: {
+        flex: 'none',
+        margin: '0',
+        fontSize: '13px',
+        fontWeight: 400,
+        lineHeight: '20px',
+        color: 'var(--dsw-alias-label-tertiary)',
+        whiteSpace: 'nowrap',
+      },
+      projectIcon: {
+        display: 'block',
+        flex: 'none',
+      },
+      projectNotice: {
+        margin: '0',
+        fontSize: '12px',
+        lineHeight: '18px',
+        color: 'var(--dsw-alias-label-tertiary)',
+        textAlign: 'right',
+        overflowWrap: 'anywhere',
+      },
+      projectAlert: {
+        margin: '0',
+        fontSize: '12px',
+        lineHeight: '18px',
+        color: 'var(--dsw-alias-state-error-primary)',
+        textAlign: 'right',
+        overflowWrap: 'anywhere',
+      },
+      projectHint: {
+        position: 'fixed',
+        zIndex: 1200,
+        display: 'block',
+        boxSizing: 'border-box',
+        width: 'max-content',
+        maxWidth: 'min(50vw, calc(100vw - 24px))',
+        padding: '3px 7px',
+        borderRadius: 'var(--dsw-radius-sm)',
+        background: 'var(--dsw-alias-tooltip-bg)',
+        color: 'var(--dsw-alias-tooltip-label)',
+        fontSize: '13px',
+        lineHeight: '20px',
+        whiteSpace: 'nowrap',
+        pointerEvents: 'none',
+        boxShadow: 'var(--dsw-elevation-panel)',
       },
       statusBox: {
         display: 'flex',
@@ -3719,12 +4115,64 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Inline monochrome brand icons. They follow the surrounding text colour
+     * and are decorative only: the adjacent word carries the accessible name.
+     */
+    function GitHubIcon() {
+      return h('svg', {
+        width: 14,
+        height: 14,
+        viewBox: '0 0 16 16',
+        fill: 'currentColor',
+        'aria-hidden': 'true',
+        focusable: 'false',
+        style: STYLE.projectIcon,
+      }, h('path', {
+        d: 'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z',
+      }))
+    }
+
+    function NpmIcon() {
+      return h('svg', {
+        width: 14,
+        height: 14,
+        viewBox: '0 0 24 24',
+        fill: 'currentColor',
+        'aria-hidden': 'true',
+        focusable: 'false',
+        style: STYLE.projectIcon,
+      }, h('path', {
+        d: 'M1.763 0C.786 0 0 .786 0 1.763v20.474C0 23.214.786 24 1.763 24h20.474c.977 0 1.763-.786 1.763-1.763V1.763C24 .786 23.214 0 22.237 0zM5.13 5.323l13.837.019-.009 13.836h-3.464l.01-10.382h-3.456l-.009 10.38h-6.91z',
+      }))
+    }
+
+    function FolderIcon() {
+      return h('svg', {
+        width: 15,
+        height: 15,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.35,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        focusable: 'false',
+        style: STYLE.projectIcon,
+      }, h('path', {
+        d: 'M2 4.3A1.3 1.3 0 0 1 3.3 3h3.1c.35 0 .68.14.93.39L8.4 4.5h4.3A1.3 1.3 0 0 1 14 5.8v5.4A1.3 1.3 0 0 1 12.7 12.5H3.3A1.3 1.3 0 0 1 2 11.2V4.3z',
+      }))
+    }
+
+    /**
      * The Settings page: preset cards, the one-line effective summary, gesture
      * selects, Restore plugin default / Discard / Save, self-check, and
      * export/import and the plugin's interface-language selector.
+     * @param props - official slot owner props, including `close` when supported.
      * @returns the section content.
      */
-    function SettingsPage() {
+    function SettingsPage(props) {
+      const closeSettings = props?.close
       // Read through this plugin's own preference rather than the slot's host
       // translator, so choosing a language here leaves the rest of DSH alone.
       const t = translate
@@ -3751,6 +4199,25 @@ window.__ModuleLoader__.load({
       // A page that unmounts mid-recording must not leave the window listener
       // (and the modal keyboard state) behind.
       useEffect(() => () => { cancelRecording() }, [])
+      // Project header UI: decoration only, never part of the saved document.
+      const [hotProject, setHotProject] = useState(null)
+      const [focusedProject, setFocusedProject] = useState(null)
+      const [revealHintOpen, setRevealHintOpen] = useState(false)
+      const [revealHintAnchor, setRevealHintAnchor] = useState(null)
+      const [previewError, setPreviewError] = useState(null)
+      const [revealError, setRevealError] = useState(null)
+      const [revealPending, setRevealPending] = useState(false)
+
+      // The Host reports the installed changelog when the page opens, so a
+      // file added or removed after boot needs no plugin reload to show up.
+      useEffect(() => { refreshChangelogInfo() }, [])
+      // Escape is also handled by the window capture listener above; this
+      // keeps the hover-only case working without a second global listener.
+      useEffect(() => {
+        const dismiss = () => { setRevealHintOpen(false) }
+        dismissRevealHint = dismiss
+        return () => { if (dismissRevealHint === dismiss) dismissRevealHint = null }
+      }, [])
 
       // Every hook is declared above this line, so the order is stable.
       const options = ACTION_OPTIONS.map(option => ({ value: option.value, label: t(option.key) }))
@@ -3811,6 +4278,179 @@ window.__ModuleLoader__.load({
         : sawComposer || document.querySelectorAll(COMPOSER_SELECTOR).length > 0
           ? t('anchor.found')
           : t('anchor.unknown')
+
+      // --- project header actions -------------------------------------------
+      // Every action below is optional and local to this header: it never
+      // touches the keymap draft, the language preference, or the saved doc.
+      const fileReady = changelogInfo.available === true
+        && typeof changelogInfo.path === 'string' && changelogInfo.path !== ''
+      const fileReason = fileReady
+        ? null
+        : changelogInfo.phase === 'missing'
+          ? 'changelog.reason.missing'
+          : changelogInfo.phase === 'unavailable'
+            ? changelogInfo.failure === 'network'
+              ? 'changelog.reason.hostOffline'
+              : 'changelog.reason.hostUnavailable'
+            : 'changelog.reason.loading'
+      const mountedId = mountedSessionId()
+      const previewReason = fileReason !== null
+        ? fileReason
+        : sidebarRightService === null || typeof sidebarRightService.openResource !== 'function'
+          ? 'changelog.reason.previewUnavailable'
+          : mountedId === null
+            ? 'changelog.reason.noSession'
+            : typeof closeSettings !== 'function'
+              ? 'changelog.reason.closeUnavailable'
+              : null
+      const revealReason = fileReason !== null
+        ? fileReason
+        : desktopStatus === 'available'
+          ? null
+          : desktopStatus === 'unsupported'
+            ? 'changelog.reason.desktopUnsupported'
+            : desktopStatus === 'unreachable'
+              ? 'changelog.reason.desktopUnreachable'
+              : desktopStatus === 'checking'
+                ? 'changelog.reason.desktopChecking'
+                : 'changelog.reason.desktopMissing'
+      const previewEnabled = previewReason === null
+      const revealEnabled = revealReason === null && !revealPending
+      const revealHintVisible = revealEnabled && revealHintOpen
+      const reasonKeys = []
+      if (previewReason !== null) reasonKeys.push(previewReason)
+      if (revealReason !== null && !reasonKeys.includes(revealReason)) reasonKeys.push(revealReason)
+
+      const showRevealHint = (event) => {
+        if (!revealEnabled) return
+        let nextAnchor = null
+        try {
+          const rect = event?.currentTarget?.getBoundingClientRect?.()
+          if (rect !== null && rect !== undefined
+            && Number.isFinite(rect.top) && Number.isFinite(rect.right) && Number.isFinite(rect.bottom)) {
+            nextAnchor = { top: rect.top, right: rect.right, bottom: rect.bottom }
+          }
+        } catch {
+          nextAnchor = null
+        }
+        setRevealHintAnchor(nextAnchor)
+        setRevealHintOpen(true)
+      }
+      const hideRevealHint = () => { setRevealHintOpen(false) }
+
+      const openChangelogPreview = () => {
+        if (!previewEnabled) return
+        const service = sidebarRightService
+        const activeSession = mountedSessionId()
+        const filePath = changelogInfo.path
+        if (service === null || activeSession === null || typeof closeSettings !== 'function'
+          || changelogInfo.available !== true || typeof filePath !== 'string') {
+          setPreviewError('changelog.previewFailed')
+          return
+        }
+        setPreviewError(null)
+        const address = sessionFileAddress(activeSession, filePath)
+        let pending
+        try {
+          // Only the resource address: DSH chooses the registered previewer.
+          pending = service.openResource(address)
+        } catch {
+          setPreviewError('changelog.previewFailed')
+          return
+        }
+        const accepted = () => {
+          try {
+            closeSettings()
+          } catch {
+            setPreviewError('changelog.closeFailed')
+          }
+        }
+        if (pending !== null && pending !== undefined && typeof pending.then === 'function') {
+          pending.then(accepted, () => { setPreviewError('changelog.previewFailed') })
+          return
+        }
+        accepted()
+      }
+
+      const revealInFolder = () => {
+        if (revealReason !== null || revealPending || revealInFlight) return undefined
+        const service = desktopFilesService
+        const filePath = changelogInfo.path
+        if (service === null || typeof service.open !== 'function'
+          || changelogInfo.available !== true || typeof filePath !== 'string') {
+          return undefined
+        }
+        revealInFlight = true
+        setRevealPending(true)
+        setRevealError(null)
+        setRevealHintOpen(false)
+        return (async () => {
+          try {
+            const result = await service.open({ path: filePath, action: 'reveal' })
+            if (result === null || typeof result !== 'object' || result.ok !== true) {
+              setRevealError('changelog.revealFailed')
+            }
+          } catch {
+            setRevealError('changelog.revealFailed')
+          } finally {
+            revealInFlight = false
+            setRevealPending(false)
+          }
+        })()
+      }
+
+      const hoverProject = id => ({
+        onMouseEnter: (event) => {
+          setHotProject(id)
+          if (id === 'reveal') showRevealHint(event)
+        },
+        onMouseLeave: () => {
+          setHotProject(current => (current === id ? null : current))
+          if (id === 'reveal') hideRevealHint()
+        },
+      })
+      const focusProject = id => ({
+        onFocus: (event) => {
+          setFocusedProject(id)
+          if (id === 'reveal') showRevealHint(event)
+        },
+        onBlur: () => {
+          setFocusedProject(current => (current === id ? null : current))
+          if (id === 'reveal') hideRevealHint()
+        },
+      })
+      const linkStyle = id => ({
+        ...STYLE.projectCapsule,
+        ...(hotProject === id ? STYLE.projectCapsuleHot : null),
+        ...(focusedProject === id ? STYLE.projectCapsuleFocus : null),
+      })
+      const segmentStyle = (id, enabled, revealSide) => ({
+        ...STYLE.projectSegment,
+        ...(revealSide ? STYLE.projectSegmentReveal : null),
+        ...(enabled
+          ? {
+              ...(hotProject === id ? STYLE.projectSegmentHot : null),
+              ...(focusedProject === id ? STYLE.projectSegmentFocus : null),
+            }
+          : STYLE.projectSegmentDisabled),
+      })
+      const hintStyle = {
+        ...STYLE.projectHint,
+        display: revealHintVisible ? 'block' : 'none',
+        ...(revealHintAnchor !== null
+          ? revealHintAnchor.top >= 44
+            ? {
+                left: `${revealHintAnchor.right}px`,
+                top: `${Math.max(8, revealHintAnchor.top - 6)}px`,
+                transform: 'translate(-100%, -100%)',
+              }
+            : {
+                left: `${revealHintAnchor.right}px`,
+                top: `${revealHintAnchor.bottom + 6}px`,
+                transform: 'translateX(-100%)',
+              }
+          : { left: '8px', top: '8px' }),
+      }
 
       const change = (gesture, value) => {
         setDraft(current => ({ ...current, bindings: { ...current.bindings, [gesture]: value } }))
@@ -3992,7 +4632,80 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { style: STYLE.page },
-        h('h2', { style: STYLE.pageTitle }, t('page.title')),
+        h('div', { style: STYLE.pageHeader },
+          h('div', { style: STYLE.headerRow },
+            h('h2', { style: STYLE.pageTitle }, t('page.title')),
+            h('div', {
+              style: STYLE.projectGroup,
+              role: 'group',
+              'aria-label': t('project.info'),
+            },
+              h('a', {
+                href: GITHUB_URL,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                style: linkStyle('github'),
+                title: t('project.githubLink'),
+                'aria-label': t('project.githubLink'),
+                ...hoverProject('github'),
+                ...focusProject('github'),
+              }, h(GitHubIcon), h('span', null, t('project.github'))),
+              h('a', {
+                href: NPM_URL,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                style: linkStyle('npm'),
+                title: t('project.npmLink'),
+                'aria-label': t('project.npmLink'),
+                ...hoverProject('npm'),
+                ...focusProject('npm'),
+              }, h(NpmIcon), h('span', null, t('project.npm'))),
+              h('span', { style: STYLE.projectVersion }, `v${VERSION}`),
+              h('div', { style: STYLE.projectSegmented },
+                h('button', {
+                  type: 'button',
+                  style: segmentStyle('changelog', previewEnabled, false),
+                  disabled: !previewEnabled,
+                  onClick: openChangelogPreview,
+                  ...hoverProject('changelog'),
+                  ...focusProject('changelog'),
+                }, h('span', null, t('project.changelog'))),
+                h('button', {
+                  type: 'button',
+                  style: segmentStyle('reveal', revealEnabled, true),
+                  disabled: !revealEnabled,
+                  'aria-label': revealReason !== null
+                    ? t(revealReason)
+                    : revealPending ? t('changelog.revealing') : t('project.reveal'),
+                  'aria-describedby': revealEnabled ? REVEAL_HINT_ID : undefined,
+                  'aria-busy': revealPending ? true : undefined,
+                  onClick: revealInFolder,
+                  ...hoverProject('reveal'),
+                  ...focusProject('reveal'),
+                }, h(FolderIcon))),
+            ),
+          ),
+          h('span', {
+            id: REVEAL_HINT_ID,
+            role: 'tooltip',
+            style: hintStyle,
+            'aria-hidden': revealHintVisible ? undefined : 'true',
+          }, t('project.reveal')),
+          reasonKeys.map(key => h('p', {
+            key: `reason-${key}`,
+            style: STYLE.projectNotice,
+            role: 'status',
+          }, t(key))),
+          previewError === null ? null : h('p', {
+            key: 'preview-error',
+            style: STYLE.projectAlert,
+            role: 'alert',
+          }, t(previewError)),
+          revealError === null ? null : h('p', {
+            key: 'reveal-error',
+            style: STYLE.projectAlert,
+            role: 'alert',
+          }, t(revealError))),
         h('div', { style: STYLE.statusBox, role: 'status' },
           h('div', { style: STYLE.statusText }, status),
           draftStatus === null ? null : h('div', { style: STYLE.statusDraft }, draftStatus),
@@ -4176,6 +4889,7 @@ window.__ModuleLoader__.load({
         LANGUAGE_KEY, LANGUAGE_OPTIONS, DEFAULT_LANGUAGE,
         normalizeLanguagePreference, resolveSystemLanguage, activeLanguage, systemLanguage,
         setLanguagePreference, translate,
+        GITHUB_URL, NPM_URL, CHANGELOG_ROUTE, CHANGELOG_FETCH_ROUTE, REVEAL_HINT_ID, sessionFileAddress,
         normalizeBindings, sameBindings, normalizeConfig, sameConfig, sameParts,
         validateConfig, defaultConfig, copyConfig,
         chordOf, canonicalChord, parseChord, formatChord, chordProblem, chordWarning, ownerIn,
@@ -4243,6 +4957,44 @@ window.__ModuleLoader__.load({
           ctx.inject(['betterSidebar'], () => {
             if (rescanSideChat !== null) rescanSideChat()
           })
+          // Optional official right-sidebar preview + session-scoped resource
+          // navigation. Older Hosts skip these callbacks and the affected
+          // header segment stays disabled with a local explanation.
+          try {
+            ctx.inject(['sidebarRight'], (scope) => {
+              let service
+              try {
+                service = scope?.sidebarRight
+                  ?? (typeof scope?.get === 'function' ? scope.get('sidebarRight') : undefined)
+              } catch {
+                service = undefined
+              }
+              if (service === undefined || service === null) return
+              const release = attachSidebarRight(service)
+              if (scope !== null && scope !== undefined && typeof scope.effect === 'function') {
+                scope.effect(() => release, 'composer-enter-newline: right sidebar preview')
+              }
+            })
+          } catch { /* optional service unavailable */ }
+          // Optional official Host desktop file operation. reveal must go
+          // through this remote; the browser never builds a local command.
+          try {
+            ctx.inject(['remote', 'remote.desktopFiles'], (scope) => {
+              let service
+              try {
+                const remote = scope?.remote
+                  ?? (typeof scope?.get === 'function' ? scope.get('remote') : undefined)
+                service = remote?.desktopFiles
+              } catch {
+                service = undefined
+              }
+              if (service === undefined || service === null) return
+              const release = attachDesktopFiles(service)
+              if (scope !== null && scope !== undefined && typeof scope.effect === 'function') {
+                scope.effect(() => release, 'composer-enter-newline: official desktop files')
+              }
+            })
+          } catch { /* optional service unavailable */ }
         }
         ctx.effect(() => () => {
           if (stopSideChat !== null) {
@@ -4253,6 +5005,8 @@ window.__ModuleLoader__.load({
             stopHost()
             stopHost = null
           }
+          detachSidebarRight()
+          detachDesktopFiles()
         }, 'composer-enter-newline: settings subscriptions')
 
         ctx.effect(() => {

@@ -489,8 +489,8 @@ const flattenHostDoc = config => ({
 // === 1. One registered command + one read-only summary =====================
 {
   const env = mount()
-  assert.equal(pkg.version, '1.7.1')
-  assert.equal(env.test.VERSION, '1.7.1')
+  assert.equal(pkg.version, '1.7.2')
+  assert.equal(env.test.VERSION, '1.7.2')
   assert.equal(env.service.commands.size, 1, 'exactly one command is registered for this plugin')
   assert.equal(env.service.registerCalls.length, 1)
   const command = env.service.commands.get(JUMP_ID)

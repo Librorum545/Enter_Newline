@@ -136,6 +136,7 @@ const createPlugin = () => registration.factory(name => {
 const mount = ({
   bindings, preset, disabled, extras, config, legacy, busyEnter, sidebar, sidebarVersion, sidechatFollow, host,
   languages = ['zh-CN', 'zh', 'en-US', 'en'], clipboard, language,
+  sidebarRight, desktopFiles, fetch: fetchStub,
 } = {}) => {
   listeners = []
   disposers.length = 0
@@ -154,6 +155,9 @@ const mount = ({
     language: languages[0] ?? '',
     ...(clipboard === undefined ? {} : { clipboard }),
   }
+  // Every mount starts from an explicit HTTP stand-in; tests that care about
+  // the changelog endpoint replace it instead of reaching the real network.
+  fakeWindow.fetch = fetchStub ?? (async () => ({ ok: false, status: 404, json: async () => ({}) }))
   if (config !== undefined) {
     storage.set(CONFIG_KEY, JSON.stringify(config))
   } else if (legacy !== undefined) {
@@ -227,9 +231,17 @@ const mount = ({
     // exercises that teardown (the diagnostics API must disappear with it).
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') disposers.push(dispose) },
     inject(deps, callback) {
-      if (deps.includes('configForms')) callback({ configForms, effect() {} })
+      const scopedEffect = (fn) => {
+        const dispose = fn()
+        if (typeof dispose === 'function') disposers.push(dispose)
+      }
+      if (deps.includes('configForms')) callback({ configForms, effect: scopedEffect })
       else if (deps.includes('betterSidebar') && sidebarVersion !== undefined) {
-        callback({ betterSidebar: { version: sidebarVersion }, effect() {} })
+        callback({ betterSidebar: { version: sidebarVersion }, effect: scopedEffect })
+      } else if (deps.includes('sidebarRight') && sidebarRight !== undefined && sidebarRight !== null) {
+        callback({ sidebarRight, effect: scopedEffect })
+      } else if (deps.includes('remote') && desktopFiles !== undefined && desktopFiles !== null) {
+        callback({ remote: { desktopFiles }, effect: scopedEffect })
       }
     },
     get(name) {
@@ -510,6 +522,13 @@ assert.deepEqual(Object.keys(zh).sort(), [
   'action.newline', 'action.queue', 'action.steer',
   'anchor.found', 'anchor.missing', 'anchor.unknown',
   'button.discard', 'button.restoreDefault', 'button.save',
+  'changelog.closeFailed', 'changelog.previewFailed',
+  'changelog.reason.closeUnavailable', 'changelog.reason.desktopChecking',
+  'changelog.reason.desktopMissing', 'changelog.reason.desktopUnreachable',
+  'changelog.reason.desktopUnsupported', 'changelog.reason.hostOffline',
+  'changelog.reason.hostUnavailable', 'changelog.reason.loading',
+  'changelog.reason.missing', 'changelog.reason.noSession',
+  'changelog.reason.previewUnavailable', 'changelog.revealFailed', 'changelog.revealing',
   'chord.disable', 'chord.disableAria',
   'chord.record', 'chord.recording', 'chord.remove',
   'diagnostics.copy',
@@ -520,6 +539,8 @@ assert.deepEqual(Object.keys(zh).sort(), [
   'language.hint', 'language.system', 'language.title',
   'nav', 'page.title',
   'preset.dsh', 'preset.dsh.desc', 'preset.plugin', 'preset.plugin.desc', 'preset.title',
+  'project.changelog', 'project.github', 'project.githubLink', 'project.info',
+  'project.npm', 'project.npmLink', 'project.reveal',
   'row.ctrlEnter', 'row.enter', 'row.shiftEnter',
   'select.aria',
   'shortcuts.disabled', 'shortcuts.fallback', 'shortcuts.hint', 'shortcuts.jump', 'shortcuts.title',
@@ -916,16 +937,16 @@ assert.ok(!missing.defaultPrevented, 'the default preset does not swallow anythi
 assert.equal(fakeWindow.__dshEnterNewline.getStatus().anchor, 'missing', 'the status reports the broken anchor')
 
 // --- settings page harness -------------------------------------------------
-const mountPage = (options) => {
+const mountPage = (options = {}) => {
   const mounted = mount(options)
   const page = mounted.registrations.find(r => r.options.name === 'settings.section').component
   const dict = mounted.dictionaries[0].zh
   const en = mounted.dictionaries[0].en
-  const render = () => {
+  const render = (props = {}) => {
     hooks.index = 0
     const t = (key, params) => (dict[key] ?? `!!${key}`)
       .replace(/\{(\w+)\}/g, (match, name) => (params?.[name] === undefined ? match : String(params[name])))
-    return page({ t })
+    return page({ t, close: options.close, ...props })
   }
   return { ...mounted, page, dict, en, render }
 }
@@ -2222,6 +2243,642 @@ assert.equal(textOf(rowRecordButtons(tree)[0]), dict['chord.record'])
   assert.deepEqual(fakeWindow.__dshEnterNewline.getStatus().language, {
     preference: 'system', resolved: 'en', system: 'en',
   })
+}
+
+// --- project header, changelog actions and optional-service degradation ----
+{
+  const GITHUB_URL = 'https://github.com/Librorum545/Enter_Newline'
+  const NPM_URL = 'https://www.npmjs.com/package/dsh-enter-newline'
+  const HOST_PATH = 'C:\\Test Install\\dsh-enter-newline\\CHANGELOG.md'
+  const EXPECTED_ADDRESS = 'dsh-resource://file/session/session-test/C:/Test%20Install/dsh-enter-newline/CHANGELOG.md'
+
+  const makeFetch = (payload, { status = 200 } = {}) => {
+    const calls = []
+    const fn = async (url, init) => {
+      calls.push({ url, init })
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => payload,
+      }
+    }
+    fn.calls = calls
+    return fn
+  }
+  const makeSidebarRight = ({ session = 'session-test' } = {}) => {
+    const mountedListeners = new Set()
+    let current = session
+    const service = {
+      calls: [],
+      openResource(address) {
+        service.calls.push({ address, argc: arguments.length })
+      },
+      mounted: {
+        getSnapshot: () => current,
+        subscribe(fn) { mountedListeners.add(fn); return () => mountedListeners.delete(fn) },
+      },
+      setSession(next) {
+        current = next
+        for (const fn of [...mountedListeners]) fn()
+      },
+    }
+    return service
+  }
+  const makeDesktopFiles = ({
+    canOpen = { ok: true, value: true },
+    open = async () => ({ ok: true, value: { opened: true } }),
+  } = {}) => {
+    const service = {
+      canOpenCalls: 0,
+      openCalls: [],
+      async canOpen() {
+        service.canOpenCalls += 1
+        return typeof canOpen === 'function' ? canOpen() : canOpen
+      },
+      async open(request) {
+        service.openCalls.push(request)
+        return typeof open === 'function' ? open(request) : open
+      },
+    }
+    return service
+  }
+  const partsOf = (pageTree) => {
+    const header = pageTree.props.children[0]
+    const headerRow = header.props.children[0]
+    const [title, group] = headerRow.props.children
+    const [github, npm, version, segmented] = group.props.children
+    const [preview, reveal] = segmented.props.children
+    const tooltip = elementsOf(pageTree, 'span').find(el => el.props.role === 'tooltip')
+    return { header, headerRow, title, group, github, npm, segmented, version, preview, reveal, tooltip }
+  }
+  const readyPage = async (overrides = {}) => {
+    let closed = 0
+    const requestedClose = Object.hasOwn(overrides, 'close')
+      ? overrides.close
+      : () => {}
+    const close = typeof requestedClose === 'function'
+      ? (...args) => {
+          closed += 1
+          return requestedClose(...args)
+        }
+      : undefined
+    const fetchStub = Object.hasOwn(overrides, 'fetch')
+      ? overrides.fetch
+      : makeFetch({ available: true, path: HOST_PATH })
+    const sidebarRight = Object.hasOwn(overrides, 'sidebarRight')
+      ? overrides.sidebarRight
+      : makeSidebarRight()
+    const desktopFiles = Object.hasOwn(overrides, 'desktopFiles')
+      ? overrides.desktopFiles
+      : makeDesktopFiles()
+    const mounted = mountPage({
+      sidebarRight,
+      desktopFiles,
+      fetch: fetchStub,
+      close,
+      languages: ['zh-CN', 'en-US'],
+      ...(overrides.host === undefined ? {} : { host: overrides.host }),
+    })
+    let pageTree = mounted.render()
+    await wait(0)
+    pageTree = mounted.render()
+    return {
+      mounted,
+      fetchStub,
+      sidebarRight,
+      desktopFiles,
+      close,
+      closed: () => closed,
+      tree: () => mounted.render(),
+      parts: () => partsOf(mounted.render()),
+      initialTree: pageTree,
+    }
+  }
+
+  // Pure address grammar: the browser only encodes the path the Host reported.
+  assert.equal(
+    t.sessionFileAddress('session-test', HOST_PATH),
+    EXPECTED_ADDRESS,
+    'backslashes normalize, spaces encode and the drive colon stays literal',
+  )
+  assert.equal(
+    t.sessionFileAddress('session a/b', 'D:\\Reports #1\\中文\\CHANGELOG.md'),
+    'dsh-resource://file/session/session%20a%2Fb/D:/Reports%20%231/%E4%B8%AD%E6%96%87/CHANGELOG.md',
+  )
+  assert.equal(t.CHANGELOG_ROUTE, '/dsh-enter-newline/changelog')
+  assert.equal(t.CHANGELOG_FETCH_ROUTE, 'dsh-enter-newline/changelog')
+  assert.equal(t.GITHUB_URL, GITHUB_URL)
+  assert.equal(t.NPM_URL, NPM_URL)
+  assert.equal(source.includes('documentPreviews.register'), false, 'the plugin never registers or replaces a document renderer')
+  assert.equal(source.includes('explorer.exe'), false, 'the browser half never builds a native shell command')
+  assert.equal(source.includes('child_process'), false, 'the browser half never launches a process')
+
+  // A ready header: public metadata is always present and independent of the
+  // saved configuration or the Host settings sync state.
+  let ready = await readyPage()
+  let pageTree = ready.initialTree
+  let parts = partsOf(pageTree)
+  let dictNow = ready.mounted.dict
+  let enNow = ready.mounted.en
+  assert.equal(ready.fetchStub.calls.length, 1, 'opening the page asks the Host once for its file')
+  assert.equal(ready.fetchStub.calls[0].url, 'dsh-enter-newline/changelog', 'a document-relative route works under the app base')
+  assert.match(ready.fetchStub.calls[0].init.credentials, /same-origin/)
+  assert.equal(ready.fetchStub.calls[0].init.cache, 'no-store')
+  assert.equal(ready.desktopFiles.canOpenCalls, 1, 'desktop availability is checked through the official service')
+
+  const rootChildren = pageTree.props.children
+  assert.equal(rootChildren[0], parts.header, 'the header is the first thing on the page')
+  assert.equal(rootChildren[1].props.role, 'status', 'the existing status card still follows the header directly')
+  const titleStyle = parts.title.props.style
+  assert.equal(parts.title.type, 'h2')
+  assert.equal(textOf(parts.title), dictNow['page.title'])
+  assert.equal(parts.title.props.children.length, 1, 'the project group is not inside the heading')
+  assert.equal(titleStyle.fontSize, '18px')
+  assert.equal(titleStyle.fontWeight, '600')
+  assert.equal(titleStyle.lineHeight, '26px')
+  assert.equal(titleStyle.color, 'var(--dsw-alias-label-primary)')
+  assert.equal(titleStyle.flex, 'none', 'the title never shrinks or truncates')
+  assert.equal(titleStyle.whiteSpace, 'nowrap')
+
+  const rowStyle = parts.headerRow.props.style
+  assert.equal(rowStyle.display, 'flex')
+  assert.equal(rowStyle.alignItems, 'center')
+  assert.equal(rowStyle.flexWrap, 'wrap', 'the group wraps inside the whole title bar')
+  const groupStyle = parts.group.props.style
+  assert.equal(parts.group.props.role, 'group')
+  assert.equal(parts.group.props['aria-label'], dictNow['project.info'])
+  assert.equal(groupStyle.display, 'flex')
+  assert.equal(groupStyle.flexWrap, 'wrap')
+  assert.equal(groupStyle.justifyContent, 'flex-end')
+  assert.equal(groupStyle.marginLeft, 'auto', 'the project information stays at the right end')
+  assert.equal(groupStyle.minWidth, 0)
+  assert.ok(flatten(pageTree).indexOf(parts.group) < flatten(pageTree).indexOf(rootChildren[1]), 'the project group never falls below the status card')
+
+  // Order: GitHub, npm, the plain version, then the segmented changelog entry.
+  assert.equal(parts.group.props.children.length, 4)
+  assert.equal(parts.group.props.children[0], parts.github)
+  assert.equal(parts.group.props.children[1], parts.npm)
+  assert.equal(parts.group.props.children[2], parts.version)
+  assert.equal(parts.group.props.children[3], parts.segmented)
+  assert.equal(parts.github.type, 'a')
+  assert.equal(parts.npm.type, 'a')
+  assert.equal(parts.segmented.type, 'div')
+  assert.equal(parts.version.type, 'span')
+  assert.equal(parts.github.props.href, GITHUB_URL)
+  assert.equal(parts.npm.props.href, NPM_URL)
+  for (const link of [parts.github, parts.npm]) {
+    assert.equal(link.props.target, '_blank', 'external links open a new tab')
+    const rel = String(link.props.rel).split(/\s+/)
+    assert.ok(rel.includes('noopener'), 'the new tab cannot reach the opener')
+    assert.ok(rel.includes('noreferrer'))
+    assert.equal(link.props.onClick, undefined, 'no script navigation replaces the settings page')
+  }
+  assert.equal(textOf(parts.github), 'GitHub')
+  assert.equal(textOf(parts.npm), 'npm')
+  assert.equal(parts.github.props.title, dictNow['project.githubLink'])
+  assert.equal(parts.github.props['aria-label'], dictNow['project.githubLink'])
+  assert.equal(parts.npm.props.title, dictNow['project.npmLink'])
+  assert.equal(parts.npm.props['aria-label'], dictNow['project.npmLink'])
+  const ghIcon = elementsOf(parts.github, 'svg')[0]
+  const npmIcon = elementsOf(parts.npm, 'svg')[0]
+  assert.ok(ghIcon && npmIcon, 'both external links carry their inline brand icon')
+  for (const icon of [ghIcon, npmIcon]) {
+    assert.equal(icon.props['aria-hidden'], 'true', 'the icon is decorative, never the only name')
+    assert.equal(icon.props.focusable, 'false')
+    assert.equal(icon.props.fill, 'currentColor', 'the inline SVG follows the text colour')
+    assert.equal(icon.props.width, 14)
+  }
+  assert.equal(parts.github.props.style.whiteSpace, 'nowrap')
+  assert.equal(parts.github.props.style.flex, 'none')
+  assert.equal(parts.npm.props.style.whiteSpace, 'nowrap')
+  assert.equal(parts.npm.props.style.flex, 'none')
+
+  // Version: plain, ordinary body-level grey text; it is not a heading, link or button.
+  assert.equal(textOf(parts.version), 'v1.7.2')
+  assert.equal(textOf(parts.version), `v${t.VERSION}`)
+  assert.equal(parts.version.props.style.fontSize, '13px')
+  assert.equal(parts.version.props.style.fontWeight, 400)
+  assert.equal(parts.version.props.style.lineHeight, '20px')
+  assert.equal(parts.version.props.style.color, 'var(--dsw-alias-label-tertiary)')
+  assert.equal(parts.version.props.style.flex, 'none')
+  assert.equal(parts.version.props.style.whiteSpace, 'nowrap')
+  assert.equal(parts.version.props.tabIndex, undefined)
+  assert.equal(parts.version.props.href, undefined)
+  assert.equal(parts.version.props.onClick, undefined)
+  assert.equal(parts.version.props.role, undefined)
+  assert.equal(parts.version.props.style.border, undefined)
+  assert.equal(parts.version.props.style.background, undefined)
+  assert.equal(parts.version.props.style.textDecoration, undefined)
+  assert.equal(elementsOf(parts.version, 'svg').length, 0)
+  assert.notEqual(parts.version.props.style.fontSize, titleStyle.fontSize)
+  assert.notEqual(parts.version.props.style.fontWeight, titleStyle.fontWeight)
+  assert.notEqual(parts.version.props.style.color, titleStyle.color)
+
+  // One segmented shell with two independent native buttons.
+  assert.equal(parts.segmented.props.children.length, 2)
+  assert.equal(parts.preview.type, 'button')
+  assert.equal(parts.reveal.type, 'button')
+  assert.equal(parts.preview.props.type, 'button')
+  assert.equal(parts.reveal.props.type, 'button')
+  assert.equal(parts.preview.props['aria-label'], undefined, 'the visible text is the preview button name')
+  assert.equal(textOf(parts.preview), dictNow['project.changelog'])
+  assert.equal(dictNow['project.changelog'], '变更日志')
+  assert.equal(textOf(parts.reveal), '', 'the right segment has no visible text, only its folder icon')
+  assert.equal(parts.reveal.props['aria-label'], '在文件夹显示')
+  assert.equal(dictNow['project.reveal'], '在文件夹显示')
+  assert.equal(parts.reveal.props['aria-describedby'], t.REVEAL_HINT_ID)
+  assert.equal(parts.preview.props.disabled, false)
+  assert.equal(parts.reveal.props.disabled, false)
+  assert.equal(parts.segmented.props.style.display, 'inline-flex')
+  assert.equal(parts.segmented.props.style.flex, 'none', 'the segmented control is one unbreakable flex item')
+  assert.equal(parts.segmented.props.style.whiteSpace, 'nowrap')
+  assert.equal(parts.segmented.props.style.borderRadius, 'var(--dsw-radius-md)')
+  assert.match(parts.segmented.props.style.border, /var\(--dsw-alias-border-l2\)/)
+  assert.equal(parts.segmented.props.style.background, 'var(--dsw-alias-bg-module-platform)')
+  assert.equal(parts.reveal.props.style.borderLeft, '0.5px solid var(--dsw-alias-border-l2)', 'one shared shell with only a middle divider')
+  assert.equal(parts.preview.props.style.borderLeft, undefined)
+  assert.equal(parts.preview.props.style.flex, 'none')
+  assert.equal(parts.reveal.props.style.flex, 'none')
+  const folderIcon = elementsOf(parts.reveal, 'svg')[0]
+  assert.ok(folderIcon)
+  assert.equal(elementsOf(parts.preview, 'svg').length, 0, 'the read-only preview segment is text-only, with no edit affordance')
+  assert.equal(folderIcon.props['aria-hidden'], 'true')
+  assert.equal(folderIcon.props.focusable, 'false')
+  assert.equal(folderIcon.props.stroke, 'currentColor')
+
+  // Tooltip: hidden at rest, only the folder hover/focus opens it, and Escape hides it.
+  assert.ok(parts.tooltip, 'the tooltip exists for aria-describedby even while hidden')
+  assert.equal(parts.tooltip.props.id, t.REVEAL_HINT_ID)
+  assert.equal(parts.tooltip.props.role, 'tooltip')
+  assert.equal(textOf(parts.tooltip), '在文件夹显示')
+  assert.equal(parts.tooltip.props.style.display, 'none', 'the hint is not a permanently visible label')
+  assert.equal(parts.tooltip.props.style.position, 'fixed', 'a fixed bubble escapes header and panel overflow clipping')
+  assert.equal(parts.tooltip.props.style.pointerEvents, 'none', 'the hint never steals clicks or focus')
+  assert.ok(Number(parts.tooltip.props.style.zIndex) >= 1000)
+  assert.match(parts.tooltip.props.style.background, /var\(--dsw-alias-tooltip-bg\)/)
+  assert.match(parts.tooltip.props.style.color, /var\(--dsw-alias-tooltip-label\)/)
+
+  const rectEvent = {
+    currentTarget: { getBoundingClientRect: () => ({ top: 100, right: 540, bottom: 124, left: 510 }) },
+  }
+  parts.preview.props.onMouseEnter({})
+  pageTree = ready.tree()
+  parts = partsOf(pageTree)
+  assert.equal(parts.preview.props.style.background, 'var(--dsw-alias-interactive-bg-hover)', 'the preview segment gets its own hover feedback')
+  assert.equal(parts.reveal.props.style.background, 'transparent', 'the folder segment is not highlighted by a preview hover')
+  assert.equal(parts.tooltip.props.style.display, 'none', 'hovering the preview text never raises the folder hint')
+  parts.preview.props.onMouseLeave({})
+  parts.github.props.onMouseEnter({})
+  parts.npm.props.onMouseEnter({})
+  pageTree = ready.tree()
+  parts = partsOf(pageTree)
+  assert.equal(parts.tooltip.props.style.display, 'none', 'GitHub/npm hover never raises the folder hint')
+
+  parts = partsOf(ready.tree())
+  parts.reveal.props.onMouseEnter(rectEvent)
+  pageTree = ready.tree()
+  parts = partsOf(pageTree)
+  assert.equal(parts.reveal.props.style.background, 'var(--dsw-alias-interactive-bg-hover)', 'the folder segment gets its own hover feedback')
+  assert.equal(parts.preview.props.style.background, 'transparent')
+  assert.equal(parts.tooltip.props.style.display, 'block')
+  assert.equal(parts.tooltip.props.style.left, '540px')
+  assert.equal(parts.tooltip.props.style.top, '94px')
+  assert.equal(parts.tooltip.props.style.transform, 'translate(-100%, -100%)')
+  parts.reveal.props.onMouseLeave({})
+  pageTree = ready.tree()
+  parts = partsOf(pageTree)
+  assert.equal(parts.tooltip.props.style.display, 'none', 'mouse leave hides the hint')
+
+  parts.reveal.props.onFocus(rectEvent)
+  pageTree = ready.tree()
+  parts = partsOf(pageTree)
+  assert.match(parts.reveal.props.style.outline, /var\(--dsw-focus-ring-color/)
+  assert.equal(parts.preview.props.style.outline, 'none')
+  assert.equal(parts.tooltip.props.style.display, 'block', 'keyboard focus shows the same hint')
+  press(makeComposer(), { key: 'Escape', keyCode: 27 })
+  pageTree = ready.tree()
+  parts = partsOf(pageTree)
+  assert.equal(parts.tooltip.props.style.display, 'none', 'Escape hides the hint even while the button keeps focus')
+  parts.reveal.props.onBlur({})
+  pageTree = ready.tree()
+  parts = partsOf(pageTree)
+  assert.equal(parts.reveal.props.style.outline, 'none', 'blur clears the focus ring')
+  parts.preview.props.onFocus({})
+  pageTree = ready.tree()
+  parts = partsOf(pageTree)
+  assert.match(parts.preview.props.style.outline, /var\(--dsw-focus-ring-color/, 'the left segment has its own focus ring')
+  assert.equal(parts.reveal.props.style.outline, 'none')
+  assert.equal(parts.tooltip.props.style.display, 'none', 'focusing the preview text never raises the folder hint')
+  parts.preview.props.onBlur({})
+
+  // DOM tab order before any config control: GitHub, npm, changelog, folder.
+  const orderTree = ready.tree()
+  parts = partsOf(orderTree)
+  const tabbable = flatten(orderTree).filter(el => typeof el === 'object' && (el.type === 'a' || el.type === 'button'))
+  assert.equal(tabbable[0], parts.github)
+  assert.equal(tabbable[1], parts.npm)
+  assert.equal(tabbable[2], parts.preview)
+  assert.equal(tabbable[3], parts.reveal)
+  assert.equal(tabbable.some(el => el === parts.version), false, 'the version is not in the tab order')
+  assert.equal(parts.preview.props.tabIndex, undefined)
+  assert.equal(parts.reveal.props.tabIndex, undefined)
+
+  // Left segment: official preview only, one argument, closes after acceptance,
+  // and never saves a dirty draft, language or Host document.
+  {
+    const events = []
+    const sidebar = makeSidebarRight()
+    sidebar.openResource = function openResource(address) {
+      sidebar.calls.push({ address, argc: arguments.length })
+      events.push('open')
+    }
+    const desktop = makeDesktopFiles()
+    const readyDraft = await readyPage({
+      sidebarRight: sidebar,
+      desktopFiles: desktop,
+      host: { value: hostValue(), user: { preset: 'plugin' } },
+      close: () => { events.push('close') },
+    })
+    let draftTree = readyDraft.tree()
+    selects(draftTree)[0].props.onChange({ target: { value: 'steer' } })
+    draftTree = readyDraft.tree()
+    assert.ok(textOf(draftTree).includes('未保存: '), 'the unsaved draft is present before opening the preview')
+    const storedBeforeClick = storage.get(CONFIG_KEY)
+    const languageBeforeClick = storage.get(LANGUAGE_KEY)
+    assert.equal(JSON.parse(storedBeforeClick).bindings.enter, 'newline', 'the cache still holds the saved map, not the draft')
+    const draftParts = partsOf(draftTree)
+    draftParts.preview.props.onClick()
+    assert.deepEqual(events, ['open', 'close'], 'close is called only after official openResource accepted')
+    assert.equal(sidebar.calls.length, 1)
+    assert.equal(sidebar.calls[0].argc, 1, 'no renderer ID, kind, or other options are passed')
+    assert.equal(sidebar.calls[0].address, EXPECTED_ADDRESS, 'the address uses the Host-reported file path and mounted session')
+    assert.equal(desktop.openCalls.length, 0, 'the left segment never invokes desktop reveal')
+    await wait(0)
+    assert.equal(readyDraft.mounted.hostForm.calls.length, 0, 'opening preview never writes the Host settings document')
+    assert.equal(storage.get(CONFIG_KEY), storedBeforeClick, 'the dirty draft was not implicitly saved locally')
+    assert.equal(storage.get(LANGUAGE_KEY), languageBeforeClick, 'opening preview does not write a language preference')
+    assert.equal(readyDraft.closed(), 1)
+  }
+
+  // Left fails synchronously or rejects asynchronously: no close, visible reason.
+  {
+    const thrown = makeSidebarRight()
+    thrown.openResource = () => { throw new Error('no preview provider') }
+    let closedCount = 0
+    const failed = await readyPage({
+      sidebarRight: thrown,
+      desktopFiles: makeDesktopFiles(),
+      close: () => { closedCount += 1 },
+    })
+    const thrownParts = partsOf(failed.initialTree)
+    thrownParts.preview.props.onClick()
+    pageTree = failed.tree()
+    assert.equal(closedCount, 0, 'a throwing official preview never closes settings')
+    assert.ok(textOf(pageTree).includes(dictNow['changelog.previewFailed']))
+    assert.ok(elementsOf(pageTree, 'p').some(p => p.props.role === 'alert' && textOf(p) === dictNow['changelog.previewFailed']))
+  }
+  {
+    let rejectOpen
+    const rejecting = makeSidebarRight()
+    rejecting.openResource = () => new Promise((resolve, reject) => { rejectOpen = reject })
+    let closedCount = 0
+    const failedAsync = await readyPage({
+      sidebarRight: rejecting,
+      desktopFiles: makeDesktopFiles(),
+      close: () => { closedCount += 1 },
+    })
+    partsOf(failedAsync.initialTree).preview.props.onClick()
+    assert.equal(closedCount, 0, 'a pending preview has not been accepted yet')
+    rejectOpen(new Error('preview rejected'))
+    await wait(0)
+    assert.equal(closedCount, 0, 'a rejected preview never closes settings')
+    assert.ok(textOf(failedAsync.tree()).includes(dictNow['changelog.previewFailed']))
+  }
+  {
+    let resolveOpen
+    const deferred = makeSidebarRight()
+    deferred.openResource = () => new Promise(resolve => { resolveOpen = resolve })
+    let closeAt = null
+    const pending = await readyPage({
+      sidebarRight: deferred,
+      desktopFiles: makeDesktopFiles(),
+      close: () => { closeAt = 'closed' },
+    })
+    partsOf(pending.initialTree).preview.props.onClick()
+    assert.equal(closeAt, null, 'nothing closes while the preview request is still pending')
+    resolveOpen()
+    await wait(0)
+    assert.equal(closeAt, 'closed', 'an asynchronously accepted request closes afterwards')
+  }
+  {
+    const throwingClose = makeSidebarRight()
+    let closed = 0
+    const closeFails = await readyPage({
+      sidebarRight: throwingClose,
+      desktopFiles: makeDesktopFiles(),
+      close: () => { closed += 1; throw new Error('cannot close') },
+    })
+    partsOf(closeFails.initialTree).preview.props.onClick()
+    const after = closeFails.tree()
+    assert.equal(closed, 1)
+    assert.ok(textOf(after).includes(dictNow['changelog.closeFailed']))
+  }
+
+  // Left capability degradation: each missing piece disables only that action
+  // and prints a localized reason; the rest of the page stays usable.
+  {
+    const missing = await readyPage({ fetch: makeFetch({ available: false, path: HOST_PATH }) })
+    parts = partsOf(missing.initialTree)
+    assert.equal(parts.preview.props.disabled, true, 'missing file disables preview')
+    assert.equal(parts.reveal.props.disabled, true, 'missing file disables reveal')
+    assert.equal(parts.reveal.props['aria-label'], dictNow['changelog.reason.missing'], 'disabled folder does not claim the action is clickable')
+    assert.equal(parts.reveal.props['aria-describedby'], undefined)
+    assert.ok(textOf(missing.initialTree).includes(dictNow['changelog.reason.missing']))
+    parts.preview.props.onClick()
+    assert.equal(missing.sidebarRight.calls.length, 0)
+    assert.equal(missing.closed(), 0)
+  }
+  {
+    const unavailable = await readyPage({ fetch: makeFetch({}, { status: 404 }) })
+    parts = partsOf(unavailable.initialTree)
+    assert.equal(parts.preview.props.disabled, true)
+    assert.equal(parts.reveal.props.disabled, true)
+    assert.ok(textOf(unavailable.initialTree).includes(dictNow['changelog.reason.hostUnavailable']))
+  }
+  {
+    const offline = await readyPage({ fetch: async () => { throw new Error('network down') } })
+    parts = partsOf(offline.initialTree)
+    assert.equal(parts.preview.props.disabled, true)
+    assert.equal(parts.reveal.props.disabled, true)
+    assert.ok(textOf(offline.initialTree).includes(dictNow['changelog.reason.hostOffline']))
+  }
+  {
+    const noPreviewService = await readyPage({ sidebarRight: undefined, close: undefined })
+    parts = partsOf(noPreviewService.initialTree)
+    assert.equal(parts.preview.props.disabled, true, 'no official right sidebar disables only preview')
+    assert.equal(parts.reveal.props.disabled, false, 'reveal stays available without the preview service')
+    assert.ok(textOf(noPreviewService.initialTree).includes(dictNow['changelog.reason.previewUnavailable']))
+  }
+  {
+    const liveSidebar = makeSidebarRight({ session: null })
+    const noSession = await readyPage({ sidebarRight: liveSidebar })
+    parts = partsOf(noSession.initialTree)
+    assert.equal(parts.preview.props.disabled, true, 'no mounted session disables preview')
+    assert.equal(parts.reveal.props.disabled, false)
+    assert.ok(textOf(noSession.initialTree).includes(dictNow['changelog.reason.noSession']))
+    liveSidebar.setSession('session-later')
+    pageTree = noSession.tree()
+    parts = partsOf(pageTree)
+    assert.equal(parts.preview.props.disabled, false, 'a newly mounted session re-enables preview through the observable')
+    parts.preview.props.onClick()
+    assert.equal(liveSidebar.calls.length, 1)
+    assert.ok(liveSidebar.calls[0].address.includes('/session-later/'), 'the live mounted session is read again before opening')
+  }
+  {
+    const noClose = await readyPage({ close: undefined })
+    parts = partsOf(noClose.initialTree)
+    assert.equal(parts.preview.props.disabled, true, 'without the official close callback preview is not offered')
+    assert.equal(parts.reveal.props.disabled, false)
+    assert.ok(textOf(noClose.initialTree).includes(dictNow['changelog.reason.closeUnavailable']))
+    partsOf(noClose.tree()).preview.props.onClick()
+    assert.equal(noClose.sidebarRight.calls.length, 0)
+  }
+  {
+    const noDesktop = await readyPage({ desktopFiles: undefined })
+    parts = partsOf(noDesktop.initialTree)
+    assert.equal(parts.reveal.props.disabled, true, 'missing official desktop service disables only reveal')
+    assert.equal(parts.preview.props.disabled, false)
+    assert.equal(parts.reveal.props['aria-label'], dictNow['changelog.reason.desktopMissing'])
+    assert.ok(textOf(noDesktop.initialTree).includes(dictNow['changelog.reason.desktopMissing']))
+  }
+  {
+    const unsupported = await readyPage({ desktopFiles: makeDesktopFiles({ canOpen: { ok: true, value: false } }) })
+    parts = partsOf(unsupported.initialTree)
+    assert.equal(parts.reveal.props.disabled, true)
+    assert.equal(parts.preview.props.disabled, false)
+    assert.ok(textOf(unsupported.initialTree).includes(dictNow['changelog.reason.desktopUnsupported']))
+  }
+  {
+    const unreachable = await readyPage({ desktopFiles: makeDesktopFiles({ canOpen: { ok: false, error: { code: 'gateway/offline' } } }) })
+    parts = partsOf(unreachable.initialTree)
+    assert.equal(parts.reveal.props.disabled, true)
+    assert.equal(parts.preview.props.disabled, false)
+    assert.ok(textOf(unreachable.initialTree).includes(dictNow['changelog.reason.desktopUnreachable']))
+  }
+
+  // Right segment: official remote.desktopFiles reveal only. It stays pending
+  // until settled, never closes settings, never writes configuration, and
+  // reports rejected or disconnected Hosts rather than claiming success.
+  {
+    let resolveOpen
+    let closedCount = 0
+    const desktop = makeDesktopFiles({ open: () => new Promise(resolve => { resolveOpen = resolve }) })
+    const sidebar = makeSidebarRight()
+    const pendingReveal = await readyPage({
+      sidebarRight: sidebar,
+      desktopFiles: desktop,
+      close: () => { closedCount += 1 },
+      host: { value: hostValue(), user: { preset: 'plugin' } },
+    })
+    const storedBeforeReveal = storage.get(CONFIG_KEY)
+    const languageBeforeReveal = storage.get(LANGUAGE_KEY)
+    let current = pendingReveal.tree()
+    let currentParts = partsOf(current)
+    assert.equal(currentParts.reveal.props['aria-label'], '在文件夹显示')
+    const request = currentParts.reveal.props.onClick()
+    assert.equal(desktop.openCalls.length, 1, 'clicking the folder calls the official service once')
+    assert.deepEqual(desktop.openCalls[0], { path: HOST_PATH, action: 'reveal' }, 'the exact Host-reported path and reveal action are passed')
+    currentParts.reveal.props.onClick()
+    assert.equal(desktop.openCalls.length, 1, 'an in-flight guard prevents a second request from the same gesture')
+    current = pendingReveal.tree()
+    currentParts = partsOf(current)
+    assert.equal(currentParts.reveal.props.disabled, true, 'the folder is disabled while the request is pending')
+    assert.equal(currentParts.reveal.props['aria-label'], dictNow['changelog.revealing'])
+    assert.equal(currentParts.reveal.props['aria-busy'], true)
+    currentParts.reveal.props.onClick()
+    assert.equal(desktop.openCalls.length, 1)
+    resolveOpen({ ok: true, value: { opened: true } })
+    await request
+    current = pendingReveal.tree()
+    currentParts = partsOf(current)
+    assert.equal(currentParts.reveal.props.disabled, false, 'the folder is usable again after the Host accepts the request')
+    assert.equal(currentParts.reveal.props['aria-label'], '在文件夹显示')
+    assert.equal(closedCount, 0, 'reveal never closes the settings panel')
+    assert.equal(sidebar.calls.length, 0, 'reveal never opens a preview tab')
+    await wait(0)
+    assert.equal(pendingReveal.mounted.hostForm.calls.length, 0, 'reveal never saves the Host settings document')
+    assert.equal(storage.get(CONFIG_KEY), storedBeforeReveal, 'reveal never writes the local configuration')
+    assert.equal(storage.get(LANGUAGE_KEY), languageBeforeReveal, 'reveal never writes the language preference')
+  }
+  for (const outcome of [
+    { name: 'Host refuses the reveal', open: async () => ({ ok: false, error: { code: 'workspace-file/outside-workspace' } }) },
+    { name: 'Host connection drops', open: async () => { throw new Error('disconnected') } },
+  ]) {
+    let closedCount = 0
+    const sidebar = makeSidebarRight()
+    const failingDesktop = makeDesktopFiles({ open: outcome.open })
+    const failing = await readyPage({
+      sidebarRight: sidebar,
+      desktopFiles: failingDesktop,
+      close: () => { closedCount += 1 },
+      host: { value: hostValue(), user: { preset: 'plugin' } },
+    })
+    const storedBeforeFailure = storage.get(CONFIG_KEY)
+    const languageBeforeFailure = storage.get(LANGUAGE_KEY)
+    const failParts = partsOf(failing.initialTree)
+    await failParts.reveal.props.onClick()
+    pageTree = failing.tree()
+    assert.ok(textOf(pageTree).includes(dictNow['changelog.revealFailed']), `${outcome.name} shows a visible localized failure`)
+    assert.ok(elementsOf(pageTree, 'p').some(p => p.props.role === 'alert' && textOf(p) === dictNow['changelog.revealFailed']))
+    assert.equal(partsOf(pageTree).reveal.props.disabled, false, `${outcome.name}: the action can be retried`)
+    assert.equal(closedCount, 0)
+    assert.equal(sidebar.calls.length, 0)
+    await wait(0)
+    assert.equal(failing.mounted.hostForm.calls.length, 0)
+    assert.equal(storage.get(CONFIG_KEY), storedBeforeFailure)
+    assert.equal(storage.get(LANGUAGE_KEY), languageBeforeFailure)
+  }
+
+  // Both languages: brand names and version stay literal, action copy and
+  // failure/status explanations follow this plugin's own language preference.
+  {
+    let closedCount = 0
+    const langSuite = mountPage({
+      sidebarRight: makeSidebarRight(),
+      desktopFiles: makeDesktopFiles({ open: async () => ({ ok: false, error: { code: 'gateway/cancelled' } }) }),
+      fetch: makeFetch({ available: true, path: HOST_PATH }),
+      close: () => { closedCount += 1 },
+      languages: ['zh-CN', 'en-US'],
+    })
+    let langTree = langSuite.render()
+    await wait(0)
+    langTree = langSuite.render()
+    let langParts = partsOf(langTree)
+    assert.equal(textOf(langParts.preview), '变更日志')
+    assert.equal(langParts.reveal.props['aria-label'], '在文件夹显示')
+    assert.equal(textOf(langParts.tooltip), '在文件夹显示')
+    assert.equal(textOf(langParts.version), 'v1.7.2')
+    await langParts.reveal.props.onClick()
+    langTree = langSuite.render()
+    assert.ok(textOf(langTree).includes(dictNow['changelog.revealFailed']))
+    languageSelect(langTree).props.onChange({ target: { value: 'en' } })
+    langTree = langSuite.render()
+    langParts = partsOf(langTree)
+    assert.equal(textOf(langParts.preview), enNow['project.changelog'])
+    assert.equal(enNow['project.changelog'], 'Changelog')
+    assert.equal(langParts.reveal.props['aria-label'], enNow['project.reveal'])
+    assert.equal(enNow['project.reveal'], 'Show in folder')
+    assert.equal(textOf(langParts.tooltip), 'Show in folder')
+    assert.equal(textOf(langParts.github), 'GitHub')
+    assert.equal(textOf(langParts.npm), 'npm')
+    assert.equal(langParts.github.props.href, GITHUB_URL)
+    assert.equal(langParts.npm.props.href, NPM_URL)
+    assert.equal(textOf(langParts.version), 'v1.7.2')
+    assert.equal(langParts.reveal.props['aria-label'], 'Show in folder', 'the folder action is still enabled after a failed request')
+    assert.ok(textOf(langTree).includes(enNow['changelog.revealFailed']), 'an existing failure message switches language')
+    assert.equal(textOf(langTree).includes(dictNow['changelog.revealFailed']), false)
+    assert.equal(closedCount, 0)
+  }
 }
 
 // --- storage failure is reported, then cleared once writes work again ------

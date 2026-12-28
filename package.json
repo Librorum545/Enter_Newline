@@ -1,14 +1,14 @@
 {
   "name": "dsh-enter-newline",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "Two composer key configurations: the plugin configuration maps Enter to a line break, Ctrl/Cmd+Enter to steer and Shift+Enter to queue, records any number of extra chords per row, and can turn an original key off inside the composer; the default configuration hot-disables the plugin and hands every key back to DSH. The whole document lives in the Host settings document (one copy per profile, shared by the desktop app and every browser) with browser storage as the offline cache; includes a one-click restore of the plugin default and JSON export/import of the same document. Since 1.7 it also shows a read-only summary of the active keymap (including disabled originals and recorded extras) directly above its one editable jump row in DSH's official shortcut reference; clicking that row closes the reference and opens this plugin's Settings section instead of recording. Newly recorded extras are checked against DSH's official editable and fixed shortcuts and refused with the localized owner label on conflict. Since 1.7.1 the Settings page offers its own interface-language selector below export/import: Chinese, English, or Follow system (the default), persisted per profile without changing the rest of DSH.",
   "license": "MIT",
   "author": "Librorum",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Librorum545/Enter_Newline.git"
+    "url": "https://github.com/Librorum545/Enter_Newline"
   },
-  "homepage": "https://github.com/Librorum545/Enter_Newline#readme",
+  "homepage": "https://github.com/Librorum545/Enter_Newline",
   "bugs": {
     "url": "https://github.com/Librorum545/Enter_Newline/issues"
   },
@@ -49,6 +49,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "CHANGELOG.md",
     "index.js",
     "client.js",
     "cordis.patch.yml",

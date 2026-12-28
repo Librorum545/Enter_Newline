@@ -84,11 +84,18 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
 
 插件在 **设置** 中注册一页「Enter 换行」（排在「通用设置」之后）：
 
+- 页面标题右边是常驻的项目信息组，顺序为 **GitHub → npm → 灰色版本号 → 分段式「变更日志」入口**；窄面板下在标题栏内部换行并保持右对齐。**GitHub** 指向[仓库首页](https://github.com/Librorum545/Enter_Newline)，**npm** 指向[公开包页面](https://www.npmjs.com/package/dsh-enter-newline)；「变更日志」文字按钮指向 `CHANGELOG.md`，调用 DSH 官方文件预览 `sidebarRight.openResource` 打开；文件夹图标按钮负责打开文件资源管理器并选中 `CHANGELOG.md`
+  
 - 顶部「当前生效」按动作汇总此刻按键真正会发生什么，例如 `当前生效: Ctrl+Shift+Q = 换行 · Ctrl/Cmd+Enter = 插话发送 · Shift+Enter, Alt+Enter = 排队发送`。停用的原键不出现，同一动作的键用逗号并列，按「换行 → 插话发送 → 排队发送」排列；没有可用键时显示「(没有可用按键)」。「未保存」只在草稿与已保存配置不同时出现，提示保存后生效。
+
 - 配置位置一行会显示 `已同步到 Host 设置文档` / `正在读取 Host 设置` / `仅本浏览器` / `Host 未接受写入` / `连不上 Host 设置`。
+
 - 两张配置卡：「默认配置」热关闭插件；「插件配置」显示三行配置、恢复插件预设、放弃和保存。每行从左到右是原键（停用后置灰并加删除线）、「停用」勾选框、等价键 chip、`录制` 按钮，右侧是该行动作的下拉框。
+
 - 错误就地显示在行内：录制失败、AltGr 提示，以及保存校验失败（没有换行/没有发送）。失败不会写存储，也不改动已保存的配置。
+
 - 「输入框锚点：已检测到 / 未检测到」用于提示 DSH 改版后 `[data-composer-input]` 是否仍存在。
+
 - 「导出 / 导入」：导出当前已保存的整份配置为 JSON；粘贴同样形状的 JSON 后点「导入」立即生效。导出内容即存储文档：
 
     ```json
@@ -101,7 +108,9 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
     ```
 
     `extras` 是各行录制下来的组合键，按录制顺序排列。导入只接受这一种四字段文档：字段必须齐全且类型正确，每个组合键合法且只用一次，映射仍能换行和发送；任一项不满足都拒绝且不写存储。修饰键大小写会自动规范（如 `alt+enter` → `Alt+Enter`）。旧版的 `{ plugin, format: 1, … }` 信封和裸三键映射不再接受。
+
 - 「界面语言」位于「导出 / 导入」下方，可选「跟随系统 / 中文 / English」，默认跟随系统（系统语言为中文时显示中文，否则英文）。选择立即生效并保存，重载后保持，也写入同一 profile 的 Host 文档。它只影响本插件的设置页、导航项、快捷键速查中的摘要与跳转行及提示，不改变 DSH 自身的语言；语言偏好独立于键位，不写进导出的 JSON，切换语言不会改键位草稿，也不影响恢复预设或导入。
+
 - 「侧边对话（dsh-better-sidebar）」：旧版（0.33 及更早）启用时，只读显示它当前的发送键（`Enter 发送` 或 `Ctrl/Cmd+Enter 发送`），可打开「跟随本插件的映射」。两态下只同步“哪个键发送”：本插件 Enter 是换行时侧边栏用 Ctrl/Cmd+Enter 发送，Enter 是发送时侧边栏用 Enter 发送。0.34+ 已改用官方侧边对话的 Host composer，不再显示开关，由本插件的主映射直接接管。
 
 映射与配置保存在 Host 用户设置文档的 `composer-enter-newline` 插件行（profile 的 `cordis.patch.yml` 中那一块），同一 profile 的桌面端和任何浏览器共用一份，改一次另一处刷新即跟上。两层存储：
@@ -159,6 +168,7 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
 - 第三方改键插件（`keyboard-shortcut`、`composer-shortcuts` 等）不在检查范围内，同一个键谁先 `preventDefault` 谁生效。
 - 官方快捷键速查的摘要注入与跳转依赖官方弹层结构（行标签、搜索区、设置导航等）。DSH 改版后若找不到锚点，会安静地不显示摘要、不拦截点击，主按键映射与设置页不受影响；此时仍可在官方弹层里录制官方快捷键，或直接在本插件设置页改键。`shortcuts` 服务不可用时仍会尝试显示只读摘要，但不提供跳转行与冲突检查。
 - 插件界面语言只覆盖本插件自己的界面与提示，不改变 DSH 的全局语言；只内置简体中文与英文，跟随系统时其他语言显示英文。快捷键冲突提示中的占用者名称由宿主按 DSH 自己的语言提供。
+- 标题栏的两个变更日志动作依赖较新的 DSH 可选能力（右侧栏 `sidebarRight.openResource` 与已挂载会话、设置页 `close` 回调、Host 认证只读路由、`remote.desktopFiles`）及随包交付的实际文件。本版按 DSH `0.3.0-rc.3` 核对接口并在隔离开发 web profile 验证，不外推为 `engines.dsh` 范围内每个旧版都具有同样能力；旧版缺少哪一项就只禁用对应段并说明原因，GitHub／npm／版本号与原有设置功能仍可使用。
 - 「插话/排队」依赖读取 `ui-conversation` 的 `busyEnter`，读不到时按 `queue` 处理；会话不支持插话时，「插话发送」由 composer 自行退化为排队；输入框为空且队列里已有消息时，走 Ctrl/Cmd 通道的动作会按 DSH 原生语义变成「插话全部排队消息」。
 - 配置随 profile 走，不同 profile（不同 `$DSH_HOME` 或 profile 名）各存一份；跨 profile 或跨机器请用导出/导入。
 - 侧边对话联动只适用于 `dsh-better-sidebar` 0.33 及更早版本，只同步“哪个键发送”：Shift+Enter 在侧边对话里始终换行，「停用」只作用于本插件的 composer，投影仍按 Enter 那一行的动作。它的客户端只在启动时读一次设置，写入后可能要刷新页面或重开面板；跟随期间若在侧边栏自己的设置里改发送键，本插件会视为你另有选择并自动关闭跟随。0.34+ 请直接依赖主映射。
@@ -223,9 +233,9 @@ Host 半件（`index.js`、`cordis.patch.yml`、新增插件行）在进程启�
 
 `npm test` 依次运行三组测试：
 
-- `test/client.test.mjs`：用最小的 React 与 window 打桩运行 `client.js`，覆盖默认与自定义映射、`busyEnter` 变化、停用与等价键、chord 规范化与校验、录制器、输入法宽限、补全菜单三态、锚点失败安全、诊断 API、设置页交互与校验、导出/导入、配置切换、浏览器存储失败、Host 同步与回退、旧存储兼容、侧边对话联动、界面语言与中英文案。
+- `test/client.test.mjs`：用最小的 React 与 window 打桩运行 `client.js`，覆盖默认与自定义映射、`busyEnter` 变化、停用与等价键、chord 规范化与校验、录制器、输入法宽限、补全菜单三态、锚点失败安全、诊断 API、设置页交互与校验、设置页标题栏与分段「变更日志」入口、官方预览/桌面定位的能力降级与失败路径、导出/导入、配置切换、浏览器存储失败、Host 同步与回退、旧存储兼容、侧边对话联动、界面语言与中英文案。
 - `test/shortcut-reference.test.mjs`：用 happy-dom 的真实 DOM、事件与 `MutationObserver` 覆盖官方快捷键速查：摘要分组与停用行、搜索隐藏与恢复、跳转点击与退路、生命周期清理，以及录制时对官方可编辑命令、固定键位和平台修饰键的冲突检测。
-- `test/host.test.mjs`：验证 Host 半件的 `Config` 七个字段均为 volatile、默认值与类型校验、旧文档兼容、`settings.configure({ auto: false })` 绑定，以及 `schemastery` 不可解析时隔离副本的降级加载。
+- `test/host.test.mjs`：验证 Host 半件的 `Config` 七个字段均为 volatile、默认值与类型校验、旧文档兼容、`settings.configure({ auto: false })` 绑定、认证只读 `CHANGELOG.md` 位置查询（仅报告自身安装旁的真实文件、缺失/无 webServer/路由冲突时安全降级），以及 `schemastery` 不可解析时隔离副本的降级加载。
 
 这些测试使用打桩与 happy-dom，真实输入法、补全菜单和热加载仍需在浏览器中验证。
 
