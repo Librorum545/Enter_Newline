@@ -94,7 +94,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-enter-newline',
   factory(require) {
     const React = require('react')
-    const { useState, useEffect } = React
+    const { useState, useEffect, useRef } = React
     const h = React.createElement
 
     /** Package name used in console diagnostics. */
@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
     /** The highlight reaches the DOM only through this attribute. */
     const HIGHLIGHT_ATTR = 'aria-activedescendant'
     /** Package version exposed by the diagnostics API (`npm test` keeps it honest). */
-    const VERSION = '1.7.2'
+    const VERSION = '1.8.0'
     /** Mirrors DSH's own `composingUntil = Date.now() + 10`, with a 2ms margin. */
     const COMPOSITION_GRACE_MS = 12
     /** Replayed events, so the capture listener ignores its own dispatches. */
@@ -134,6 +134,239 @@ window.__ModuleLoader__.load({
     const LEGACY_PRESET_KEY = 'composer-enter-newline:preset'
     /** This plugin's own interface-language preference ('system' | 'zh' | 'en'). */
     const LANGUAGE_KEY = 'composer-enter-newline:language'
+    /** Last Host-confirmed scheme-library mirror: `{ version: 1, schemes: [...] }`. */
+    const SCHEMES_KEY = 'composer-enter-newline:schemes'
+    /** Clearly-labelled browser-local scheme library used when Host storage is unavailable. */
+    const SCHEMES_LOCAL_KEY = 'composer-enter-newline:schemes-local'
+
+    /** Envelope version of the local scheme-library mirrors. */
+    const SCHEMES_VERSION = 1
+    const SCHEMES_MAX_COUNT = 8
+    const SCHEMES_NAME_MAX = 24
+    const SCHEME_ID_RE = /^s_[0-9a-f]{32}$/
+    const SCHEMES_GESTURES = ['enter', 'ctrlEnter', 'shiftEnter']
+
+    function isPlainData(value) {
+      return value !== null && typeof value === 'object' && !Array.isArray(value)
+    }
+
+    function hasExactDataKeys(value, keys) {
+      if (!isPlainData(value)) return false
+      const own = Object.keys(value)
+      return own.length === keys.length && keys.every(key => Object.hasOwn(value, key))
+    }
+
+    function schemeNameText(raw) {
+      return typeof raw === 'string' ? raw.trim() : null
+    }
+
+    function schemeNameKey(name) {
+      return name.normalize('NFC').toLowerCase()
+    }
+
+    function parseSchemeName(raw) {
+      const name = schemeNameText(raw)
+      if (name === null) return { ok: false, code: 'scheme.name.invalid' }
+      if (name === '') return { ok: false, code: 'scheme.name.empty' }
+      if (Array.from(name).length > SCHEMES_NAME_MAX) return { ok: false, code: 'scheme.name.tooLong' }
+      return { ok: true, name }
+    }
+
+    /**
+     * Strictly parse one canonical four-field key configuration document: an
+     * exact key set at every level, exact types, canonicalized extras, and
+     * the same save-time rules as validateConfig. Extra/missing keys are
+     * refused, never silently dropped or filled from defaults.
+     */
+    function parseSchemeDoc(raw) {
+      if (!hasExactDataKeys(raw, ['preset', 'bindings', 'disabled', 'extras'])) return { ok: false, code: 'io.badShape' }
+      if (raw.preset !== 'plugin' && raw.preset !== 'dsh') return { ok: false, code: 'io.badShape' }
+      if (!hasExactDataKeys(raw.bindings, SCHEMES_GESTURES)
+        || !hasExactDataKeys(raw.disabled, SCHEMES_GESTURES)
+        || !hasExactDataKeys(raw.extras, SCHEMES_GESTURES)) return { ok: false, code: 'io.badShape' }
+      const doc = { preset: raw.preset, bindings: {}, disabled: {}, extras: emptyExtras() }
+      for (const gesture of SCHEMES_GESTURES) {
+        const action = raw.bindings[gesture]
+        if (!ACTIONS.includes(action)) return { ok: false, code: 'io.badShape' }
+        doc.bindings[gesture] = action
+        if (typeof raw.disabled[gesture] !== 'boolean') return { ok: false, code: 'io.badShape' }
+        doc.disabled[gesture] = raw.disabled[gesture]
+        const list = raw.extras[gesture]
+        if (!Array.isArray(list)) return { ok: false, code: 'io.badShape' }
+        for (const entry of list) {
+          const chord = typeof entry === 'string' ? canonicalChord(entry) : null
+          if (chord === null) return { ok: false, code: 'io.badChord' }
+          doc.extras[gesture].push(chord)
+        }
+      }
+      const refusal = validateConfig(doc)
+      if (refusal !== null) return { ok: false, code: refusal }
+      return { ok: true, doc }
+    }
+
+    /** Validate one scheme entry and return a detached, normalized copy. */
+    function parseSchemeEntry(raw) {
+      if (!hasExactDataKeys(raw, ['id', 'name', 'doc'])) return { ok: false, code: 'scheme.invalid' }
+      if (typeof raw.id !== 'string' || !SCHEME_ID_RE.test(raw.id)) return { ok: false, code: 'scheme.id.invalid' }
+      const name = parseSchemeName(raw.name)
+      if (!name.ok) return name
+      const doc = parseSchemeDoc(raw.doc)
+      if (!doc.ok) return doc
+      return { ok: true, scheme: { id: raw.id, name: name.name, doc: doc.doc } }
+    }
+
+    /** Validate a whole schemes array as one unit; an invalid item refuses all. */
+    function parseSchemeLibrary(raw) {
+      if (!Array.isArray(raw)) return { ok: false, code: 'library.invalid' }
+      if (raw.length > SCHEMES_MAX_COUNT) return { ok: false, code: 'library.tooMany' }
+      const schemes = []
+      const ids = new Set()
+      const names = new Set()
+      for (const candidate of raw) {
+        const parsed = parseSchemeEntry(candidate)
+        if (!parsed.ok) return parsed
+        const { id, name, doc } = parsed.scheme
+        if (ids.has(id)) return { ok: false, code: 'scheme.id.duplicate' }
+        const key = schemeNameKey(name)
+        if (names.has(key)) return { ok: false, code: 'scheme.name.duplicate' }
+        ids.add(id)
+        names.add(key)
+        schemes.push({ id, name, doc })
+      }
+      return { ok: true, schemes }
+    }
+
+    /** Accept only a validated Host-confirmed or local-mode mirror envelope. */
+    function parseSchemeMirror(raw) {
+      if (!isPlainData(raw)) return null
+      if (!hasExactDataKeys(raw, ['version', 'schemes']) || raw.version !== 1) return null
+      const parsed = parseSchemeLibrary(raw.schemes)
+      return parsed.ok ? { version: 1, schemes: parsed.schemes } : null
+    }
+
+    function schemeDeepCopy(scheme) {
+      return { id: scheme.id, name: scheme.name, doc: copyConfig(scheme.doc) }
+    }
+
+    function sameSchemeValue(a, b) {
+      return a !== null && b !== null && a.id === b.id && a.name === b.name && sameConfig(a.doc, b.doc)
+    }
+
+    function sameSchemeLibrary(a, b) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+      return a.every((scheme, index) => sameSchemeValue(scheme, b[index]))
+    }
+
+    /** 128-bit random scheme id: local host `window`, else global crypto. */
+    function createSchemeId(library) {
+      const cryptoApi = (typeof window !== 'undefined' && window.crypto)
+        || (typeof crypto !== 'undefined' ? crypto : null)
+      if (cryptoApi === null || typeof cryptoApi.getRandomValues !== 'function') return null
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const bytes = new Uint8Array(16)
+        cryptoApi.getRandomValues(bytes)
+        let hex = ''
+        for (const byte of bytes) hex += byte.toString(16).padStart(2, '0')
+        const id = `s_${hex}`
+        if (!SCHEME_ID_RE.test(id)) return null
+        if (!library.some(scheme => scheme.id === id)) return id
+      }
+      return null
+    }
+
+    /**
+     * Pure library reducer: returns a new detached library, never mutates its
+     * input and never touches the live configuration or the Host.
+     * @param library - the known current library.
+     * @param action - create | rename | overwrite | delete.
+     * @returns `{ ok: true, schemes }` or `{ ok: false, code }`.
+     */
+    function reduceSchemeLibrary(library, action) {
+      const base = parseSchemeLibrary(library)
+      if (!base.ok) return base
+      const schemes = base.schemes
+      if (action === null || typeof action !== 'object') return { ok: false, code: 'scheme.invalid' }
+      switch (action.type) {
+        case 'create': {
+          if (schemes.length >= SCHEMES_MAX_COUNT) return { ok: false, code: 'library.full' }
+          const name = parseSchemeName(action.name)
+          if (!name.ok) return name
+          const doc = parseSchemeDoc(action.doc)
+          if (!doc.ok) return doc
+          if (action.id !== undefined) {
+            if (typeof action.id !== 'string' || !SCHEME_ID_RE.test(action.id)) return { ok: false, code: 'scheme.id.invalid' }
+            if (schemes.some(item => item.id === action.id)) return { ok: false, code: 'scheme.id.duplicate' }
+          }
+          const key = schemeNameKey(name.name)
+          if (schemes.some(item => schemeNameKey(item.name) === key)) return { ok: false, code: 'scheme.name.duplicate' }
+          const id = action.id !== undefined ? action.id : createSchemeId(schemes)
+          if (id === null) return { ok: false, code: 'scheme.id.unavailable' }
+          return { ok: true, schemes: [...schemes, { id, name: name.name, doc: doc.doc }] }
+        }
+        case 'rename': {
+          const index = schemes.findIndex(item => item.id === action.id)
+          if (index === -1) return { ok: false, code: 'scheme.notFound' }
+          const name = parseSchemeName(action.name)
+          if (!name.ok) return name
+          const key = schemeNameKey(name.name)
+          if (schemes.some((item, i) => i !== index && schemeNameKey(item.name) === key)) {
+            return { ok: false, code: 'scheme.name.duplicate' }
+          }
+          const next = schemes.map((item, i) => (i === index ? { id: item.id, name: name.name, doc: copyConfig(item.doc) } : item))
+          return { ok: true, schemes: next }
+        }
+        case 'overwrite': {
+          const index = schemes.findIndex(item => item.id === action.id)
+          if (index === -1) return { ok: false, code: 'scheme.notFound' }
+          const doc = parseSchemeDoc(action.doc)
+          if (!doc.ok) return doc
+          const next = schemes.map((item, i) => (i === index ? { id: item.id, name: item.name, doc: doc.doc } : item))
+          return { ok: true, schemes: next }
+        }
+        case 'delete': {
+          const index = schemes.findIndex(item => item.id === action.id)
+          if (index === -1) return { ok: false, code: 'scheme.notFound' }
+          return { ok: true, schemes: schemes.filter((_, i) => i !== index) }
+        }
+        default:
+          return { ok: false, code: 'scheme.invalid' }
+      }
+    }
+
+    /** Current-matches: full four-part value equality per saved scheme. */
+    function matchingSchemeIds(library, current) {
+      const ids = new Set()
+      if (!Array.isArray(library) || current === null || typeof current !== 'object') return ids
+      for (const scheme of library) {
+        if (scheme !== null && typeof scheme === 'object' && scheme.doc && sameConfig(scheme.doc, current)) {
+          ids.add(scheme.id)
+        }
+      }
+      return ids
+    }
+
+    /** Recompute the matches from live configuration and the pinned library. */
+    function syncComputedLibrary() {
+      const live = liveConfig()
+      schemeMatches = matchingSchemeIds(schemesPinned, live)
+      schemePinned = live
+    }
+
+    /** Last Host-confirmed mirror, or the clearly-labelled local mode mirror. */
+    function readSchemeMirror(key) {
+      const raw = readStored(key)
+      if (raw === null) return { status: 'empty', mirror: null }
+      try {
+        const parsed = parseSchemeMirror(JSON.parse(raw))
+        return parsed === null ? { status: 'corrupt', mirror: null } : { status: 'ok', mirror: parsed }
+      } catch {
+        return { status: 'corrupt', mirror: null }
+      }
+    }
+
+    function writeSchemeMirror(key, schemes) {
+      return persist(key, JSON.stringify({ version: SCHEMES_VERSION, schemes }))
+    }
     /** Selectable interface-language preferences, in display order. */
     const LANGUAGE_OPTIONS = ['system', 'zh', 'en']
     /** Actions a gesture can perform in the plugin preset. */
@@ -552,15 +785,21 @@ window.__ModuleLoader__.load({
      * @param next - the document to apply (normalized here).
      * @returns the applied document.
      */
-    function applyConfig(next) {
+    function applyConfig(next, intent = null) {
       const normalized = normalizeConfig(next)
       preset = normalized.preset
       bindings = normalized.bindings
       disabled = normalized.disabled
       extras = normalized.extras
       rebuildChordMap()
+      syncComputedLibrary()
       const stored = persist(CONFIG_KEY, JSON.stringify(liveConfig()))
       console.info(LOG, stored ? 'configuration saved' : 'configuration saved (not persisted)', liveConfig())
+      // A named-scheme apply is one ordinary applyConfig call; the Host write
+      // still only touches the four current-config fields (never the library).
+      hostApplyIntent = (intent !== null && typeof intent === 'object' && intent.kind === 'scheme')
+        ? { ...intent }
+        : null
       // The side card's mode is a projection of the Enter row: re-project on change.
       reconcileSideChat()
       scheduleHostWrite()
@@ -1290,11 +1529,308 @@ window.__ModuleLoader__.load({
     let hostOffline = false
     /** A coalescing Host write is already queued for this task. */
     let hostWriteQueued = false
+    /** A coalescing language-only Host write is already queued for this task. */
+    let hostLanguageWriteQueued = false
+    // --- named key-scheme library (1.8.0) state -----------------------------
+    /** The displayed library (validated, detached): confirmed Host or local mode. */
+    let schemesPinned = []
+    /** Scheme ids whose doc equals the current live config (full four-part equality). */
+    let schemeMatches = new Set()
+    /** Last live config matches were computed against. */
+    let schemePinned = liveConfig()
+    /** How the displayed library is authoritative: 'pending' | 'host' | 'local'. */
+    let schemesHostMode = 'pending'
+    /** Per-Host observation epoch; late answers from an older epoch are discarded. */
+    let schemesEpoch = 0
+    /** Library writes queued or in flight for the current epoch. */
+    let schemesPendingOps = 0
+    /** One Host answer waiting to replace the library. */
+    let schemesNextLibrary = null
+    /** Pending Op basis: revision of a Host snapshot that advanced or changed the library. */
+    let schemesHostBasisRevision = null
+    /** Serial scheme-write chain. */
+    let schemesQueue = Promise.resolve()
+    /** Last outcome of a Host answer that could not be confirmed (outcome unknown). */
+    let schemesUnknown = null
+    /** Result of the last named-scheme apply, for local-only notices. */
+    let schemesApplyNotice = null
+    /** Whether writes to the scheme library may be offered on this Host. */
+    function schemesWritable() {
+      return schemesHostMode === 'host'
+        && hostForm !== null && hostStatus === 'ready'
+        && schemesPendingOps === 0
+        && schemesUnknown === null
+    }
+
+    /** @returns whether a special state should block new library mutations. */
+    function schemesBlocked() {
+      if (schemesPendingOps > 0) return true
+      if (schemesUnknown !== null) return true
+      return false
+    }
+
+    /** Deep, stable snapshot of the displayed library (fresh objects every read). */
+    function currentLibrary() {
+      return schemesPinned.map(schemeDeepCopy)
+    }
+
+    /**
+     * Library CRUD offered to the page. Each call is one whole-library
+     * mutation under the Host's revision fence, serialized with every other
+     * library write so two quick clicks cannot overwrite each other. It never
+     * calls applyConfig and never writes the current-config fields.
+     * @param action - create | rename | overwrite | delete.
+     * @returns a promise resolving to `{ ok, code }`; never rejects.
+     */
+    function submitSchemeAction(action) {
+      const epoch = schemesEpoch
+      const form = hostForm
+      if (schemesLocalMode) return Promise.resolve(localSchemeAction(action))
+      if (form === null || hostStatus !== 'ready') {
+        return Promise.resolve({ ok: false, code: 'scheme.hostUnavailable' })
+      }
+      if (!Object.hasOwn(form.getSnapshot()?.value ?? {}, 'schemes')) {
+        return Promise.resolve({ ok: false, code: 'scheme.unsupported' })
+      }
+      if (schemesUnknown !== null) return Promise.resolve({ ok: false, code: 'scheme.unknownPending' })
+      // Only the locally checked shape/name/bounds decision is made now:
+      // duplicate names, target existence and counts are decided when this
+      // queued operation actually runs against the freshest Host snapshot.
+      if (action === null || typeof action !== 'object') return Promise.resolve({ ok: false, code: 'scheme.invalid' })
+      if (action.type === 'create') {
+        if (schemesPinned.length >= SCHEMES_MAX_COUNT) return Promise.resolve({ ok: false, code: 'library.full' })
+        const name = parseSchemeName(action.name)
+        if (!name.ok) return Promise.resolve(name)
+        const doc = parseSchemeDoc(action.doc)
+        if (!doc.ok) return Promise.resolve(doc)
+      } else if (action.type === 'rename') {
+        if (typeof action.id !== 'string') return Promise.resolve({ ok: false, code: 'scheme.notFound' })
+        const name = parseSchemeName(action.name)
+        if (!name.ok) return Promise.resolve(name)
+      } else if (action.type === 'overwrite') {
+        if (typeof action.id !== 'string') return Promise.resolve({ ok: false, code: 'scheme.notFound' })
+        const doc = parseSchemeDoc(action.doc)
+        if (!doc.ok) return Promise.resolve(doc)
+      } else if (action.type === 'delete') {
+        if (typeof action.id !== 'string') return Promise.resolve({ ok: false, code: 'scheme.notFound' })
+      } else return Promise.resolve({ ok: false, code: 'scheme.invalid' })
+      schemesPendingOps += 1
+      const run = async () => {
+        if (epoch !== schemesEpoch) return { ok: false, code: 'scheme.stale' }
+        const snapshot = form.getSnapshot()
+        const current = parseSchemeLibrary(snapshot?.value?.schemes)
+        if (!current.ok) return { ok: false, code: current.code }
+        if (action.type === 'rename' || action.type === 'overwrite' || action.type === 'delete') {
+          const target = current.schemes.find(item => item.id === action.id)
+          if (target === undefined) return { ok: false, code: 'scheme.notFound' }
+          if (!sameSchemeValue(target, schemesPinned.find(item => item.id === action.id))) {
+            return { ok: false, code: 'scheme.stale' }
+          }
+        }
+        if (action.type === 'create' && !sameSchemeLibrary(current.schemes, schemesPinned)) {
+          // Someone else changed the library since this form was opened; the
+          // new entry is still created on top of the latest accepted library.
+          schemesPinned = current.schemes.map(schemeDeepCopy)
+          syncComputedLibrary()
+          notifyPage()
+        }
+        const reduced = reduceSchemeLibrary(current.schemes, action)
+        if (!reduced.ok) return reduced
+        const revision = typeof snapshot?.revision === 'number' ? snapshot.revision : undefined
+        if (revision === undefined) return { ok: false, code: 'scheme.stale' }
+        let accepted
+        try {
+          accepted = await form.mutate([
+            { op: 'set', path: ['schemes'], value: reduced.schemes },
+          ], revision)
+        } catch {
+          if (epoch !== schemesEpoch) return { ok: false, code: 'scheme.stale' }
+          // Transport failure while a write may already have been applied:
+          // lock the library behind an explicit Host read; never auto-retry.
+          schemesUnknown = { code: 'scheme.unknown', action: action.type, at: Date.now() }
+          return { ok: false, code: 'scheme.unknown' }
+        }
+        if (epoch !== schemesEpoch) return { ok: false, code: 'scheme.stale' }
+        if (accepted === false) {
+          const after = form.getSnapshot()
+          const parsedAfter = parseSchemeLibrary(after?.value?.schemes)
+          if (parsedAfter.ok) {
+            if (!sameSchemeLibrary(schemesPinned, parsedAfter.schemes)) {
+              schemesPinned = parsedAfter.schemes.map(schemeDeepCopy)
+              syncComputedLibrary()
+            }
+            schemesHostMode = 'host'
+            writeSchemeMirror(SCHEMES_KEY, schemesPinned)
+          }
+          return { ok: false, code: 'scheme.rejected' }
+        }
+        // Prompt returns only a boolean, so verify the accepted value from the
+        // snapshot the form publishes before reporting success.
+        let checked = parseSchemeLibrary(form.getSnapshot()?.value?.schemes)
+        if (!checked.ok || !sameSchemeLibrary(checked.schemes, reduced.schemes)) {
+          await Promise.resolve()
+          checked = parseSchemeLibrary(form.getSnapshot()?.value?.schemes)
+        }
+        if (!checked.ok || !sameSchemeLibrary(checked.schemes, reduced.schemes)) {
+          schemesUnknown = { code: 'scheme.unknown', action: action.type, at: Date.now() }
+          return { ok: false, code: 'scheme.unknown' }
+        }
+        schemesPinned = reduced.schemes.map(schemeDeepCopy)
+        schemesHostMode = 'host'
+        const settledSnapshot = form.getSnapshot()
+        schemesHostBasisRevision = typeof settledSnapshot?.revision === 'number' ? settledSnapshot.revision : schemesHostBasisRevision
+        syncComputedLibrary()
+        writeSchemeMirror(SCHEMES_KEY, schemesPinned)
+        return { ok: true, schemes: currentLibrary() }
+      }
+      const task = schemesQueue.then(run, run)
+      schemesQueue = task.then(() => undefined, () => undefined)
+      return task
+        .then(result => result)
+        .catch(() => ({ ok: false, code: 'scheme.unknown' }))
+        .finally(() => {
+          if (epoch !== schemesEpoch) return
+          schemesPendingOps = Math.max(0, schemesPendingOps - 1)
+          notifyPage()
+        })
+    }
+
+    /**
+     * Local-mode library mutation: only for a browser that deliberately runs
+     * without scheme-capable Host storage. Persists to a separate, clearly
+     * labelled localStorage key and never pretends Host confirmation.
+     */
+    function localSchemeAction(action) {
+      const reduced = reduceSchemeLibrary(schemesPinned, action)
+      if (!reduced.ok) return reduced
+      const stored = writeSchemeMirror(SCHEMES_LOCAL_KEY, reduced.schemes)
+      if (!stored) return { ok: false, code: 'scheme.localStorageFailed' }
+      schemesPinned = reduced.schemes.map(schemeDeepCopy)
+      schemeMatches = matchingSchemeIds(schemesPinned, liveConfig())
+      schemePinned = liveConfig()
+      notifyPage()
+      return { ok: true, schemes: currentLibrary(), local: true }
+    }
+
+    /** Switch the scheme library to explicitly-labelled local mode (empty). */
+    function enableLocalSchemes() {
+      if (schemesHostMode === 'host' || schemesLocalMode) return false
+      const local = readSchemeMirror(SCHEMES_LOCAL_KEY)
+      schemesLocalMode = true
+      schemesHostMode = 'local'
+      schemesUnknown = null
+      schemesNextLibrary = null
+      schemesPinned = local.status === 'ok' ? local.mirror.schemes.map(schemeDeepCopy) : []
+      syncComputedLibrary()
+      notifyPage()
+      return true
+    }
+
+    /** Read the local-mode library again if its cache is corrupt. */
+    function resetLocalSchemes() {
+      if (!schemesLocalMode) return { ok: false, code: 'scheme.unsupported' }
+      const stored = writeSchemeMirror(SCHEMES_LOCAL_KEY, [])
+      if (!stored) return { ok: false, code: 'scheme.localStorageFailed' }
+      schemesPinned = []
+      syncComputedLibrary()
+      notifyPage()
+      return { ok: true }
+    }
+
+
+    /** @returns whether the given Host schemes array still carries the applied scheme unchallenged. */
+    function hostSchemesMatchNotice(hostRaw, notice) {
+      if (typeof notice.expectedRevision !== 'number') return false
+      const parsed = parseSchemeLibrary(hostRaw)
+      if (!parsed.ok) return false
+      if (notice.expectedDoc !== undefined && notice.expectedDoc !== null) {
+        return parsed.schemes.some(scheme => scheme.id === notice.id && sameConfig(scheme.doc, notice.expectedDoc))
+      }
+      return parsed.schemes.some(scheme => scheme.id === notice.id)
+    }
+
+    /**
+     * Fold one Host snapshot's `schemes` field into the scheme state, without
+     * touching the current keymap. Called from syncHost on every snapshot.
+     * @param snapshot - Host form snapshot, or null when detached.
+     */
+    function syncSchemesFromHost(snapshot) {
+      if (snapshot === null || snapshot === undefined || snapshot.status !== 'ready') {
+        if (!schemesLocalMode) schemesHostMode = 'pending'
+        return
+      }
+      const value = snapshot.value
+      const revision = typeof snapshot.revision === 'number' ? snapshot.revision : null
+      if (value === undefined || value === null || typeof value !== 'object') {
+        // The row is present but its resolved section is not known yet.
+        if (!schemesLocalMode) schemesHostMode = 'pending'
+        return
+      }
+      if (!Object.hasOwn(value, 'schemes')) {
+        // A pre-1.8 Host row: there is no scheme field. In local mode / with
+        // pending local changes keep them; otherwise the library is read-only.
+        if (!schemesLocalMode && schemesPendingOps === 0) schemesHostMode = 'pending'
+        return
+      }
+      // A library write is in flight or undecided: its settlement adopts the result.
+      if (schemesPendingOps > 0 || schemesUnknown !== null) return
+      const parsed = parseSchemeLibrary(value.schemes)
+      if (!parsed.ok) {
+        if (!schemesLocalMode) schemesHostMode = 'pending'
+        schemesParseError = parsed.code
+        notifyPage()
+        return
+      }
+      schemesParseError = null
+      const sameAsPinned = sameSchemeLibrary(schemesPinned, parsed.schemes)
+      if (schemesHostMode === 'host' && !sameAsPinned) {
+        // Another window changed the accepted library: refresh the view and
+        // the new write basis. The current live keymap is never auto-changed.
+        schemesPinned = parsed.schemes.map(schemeDeepCopy)
+        schemesHostBasisRevision = revision
+        syncComputedLibrary()
+      } else if (schemesHostMode !== 'host') {
+        schemesPinned = parsed.schemes.map(schemeDeepCopy)
+        schemesHostMode = 'host'
+        schemesLocalMode = false
+        schemesHostBasisRevision = revision
+        schemesNextLibrary = null
+        syncComputedLibrary()
+      } else if (schemesHostBasisRevision === null) {
+        schemesHostBasisRevision = revision
+      }
+      writeSchemeMirror(SCHEMES_KEY, schemesPinned)
+      notifyPage()
+    }
+
+    /** True while the displayed library is a deliberately local-mode one. */
+    let schemesLocalMode = false
+    /** Unparseable Host library code, when applicable. */
+    let schemesParseError = null
+
+    /** Seed the scheme view at module load from the confirmed local mirror. */
+    function seedSchemesFromLocalMirror() {
+      const confirmed = readSchemeMirror(SCHEMES_KEY)
+      if (confirmed.status === 'ok') {
+        schemesPinned = confirmed.mirror.schemes.map(schemeDeepCopy)
+      } else {
+        schemesPinned = []
+        if (confirmed.status === 'corrupt') schemesParseError = 'library.invalid'
+      }
+      schemeMatches = matchingSchemeIds(schemesPinned, liveConfig())
+      schemePinned = liveConfig()
+    }
+    seedSchemesFromLocalMirror()
+
     /**
      * A change was saved while the Host could not take it (still loading, or
      * never served) and must reach the document once it can.
      */
     let hostLocalDirty = false
+    /** The interface language changed before the Host row was ready. */
+    let hostLanguageDirty = false
+    /** Intent carried by the next coalesced current-config write (scheme apply). */
+    let hostApplyIntent = null
 
     /**
      * Where the live configuration comes from, for the page and diagnostics.
@@ -1305,6 +1841,16 @@ window.__ModuleLoader__.load({
       if (hostRejected) return 'rejected'
       if (hostOffline) return 'offline'
       return hostStatus === 'ready' ? 'synced' : 'local'
+    }
+
+    /**
+     * Mirrors the Host's current-configuration state as a `schemes.js`-shaped
+     * document (for copy/comparison only; the Host keeps the flat wire shape).
+     * @param value - the resolved Host settings section, or undefined.
+     * @returns a complete document, or null when unreadable.
+     */
+    function hostConfigDoc(value) {
+      return hostConfigOf(value)
     }
 
     /** @returns the Host form's snapshot, or null when the service is absent. */
@@ -1342,6 +1888,33 @@ window.__ModuleLoader__.load({
     function adoptHost(snapshot) {
       const next = hostConfigOf(snapshot.value)
       if (next === null) return
+      const requireBasis = schemesApplyNotice !== null && schemesApplyNotice.syncState === 'pending' && schemesApplyNotice.pending === true
+      // Once writeHost has accepted the current-only mutation, the Host's
+      // echo necessarily carries a newer revision (the accepted write is the
+      // new basis). Only a write still pending or refused/unknown checks the
+      // read revision; every state checks the scheme document is still there.
+      const expectedRevision = schemesApplyNotice === null ? undefined : schemesApplyNotice.expectedRevision
+      const revisionOk = expectedRevision === undefined || snapshot.revision === expectedRevision
+      const basisMatches = schemesApplyNotice === null || schemesApplyNotice.syncState !== 'pending' || (
+        revisionOk
+        && Array.isArray(snapshot.value.schemes)
+        && hostSchemesMatchNotice(snapshot.value.schemes, schemesApplyNotice)
+      )
+      if (!basisMatches) {
+        // An explicit named-scheme apply is waiting to be written: a snapshot
+        // that does not still carry that scheme (another window changed or
+        // removed it) must not be adopted as the requested value.
+        if (requireBasis) {
+          schemesApplyNotice.syncState = 'stale'
+          hostLocalDirty = true
+        }
+        notifyPage()
+        return
+      }
+      if (requireBasis) {
+        schemesApplyNotice.syncState = 'confirmed'
+        schemesApplyNotice.pending = false
+      }
       const changed = !sameConfig(next, liveConfig())
       const nextLanguage = normalizeLanguagePreference(snapshot.value.language)
       const languageChanged = nextLanguage !== languagePreference
@@ -1353,6 +1926,7 @@ window.__ModuleLoader__.load({
       rebuildChordMap()
       persist(CONFIG_KEY, JSON.stringify(liveConfig()))
       persist(LANGUAGE_KEY, languagePreference)
+      syncComputedLibrary()
       if (changed) {
         console.info(LOG, 'Host settings adopted', liveConfig())
         reconcileSideChat()
@@ -1375,6 +1949,7 @@ window.__ModuleLoader__.load({
       const snapshot = readHostSnapshot()
       if (snapshot === null) {
         if (hostForm === null) hostStatus = 'unavailable'
+        syncSchemesFromHost(null)
         notifyPage()
         return
       }
@@ -1382,6 +1957,9 @@ window.__ModuleLoader__.load({
         ? snapshot.status
         : 'unavailable'
       hostRevision = typeof snapshot.revision === 'number' ? snapshot.revision : null
+      // The scheme library has its own observation context, but rides this
+      // same settings-row subscription (the plan's single read path).
+      syncSchemesFromHost(snapshot)
       if (hostStatus !== 'ready') {
         notifyPage()
         return
@@ -1400,9 +1978,13 @@ window.__ModuleLoader__.load({
       }
       // A save made before the Host answered outranks the document it has not
       // reached yet: writing it beats adopting the older value over it.
-      if (hostLocalDirty) {
+      if (hostLocalDirty || hostLanguageDirty) {
+        const writeConfig = hostLocalDirty
+        const writeLanguage = hostLanguageDirty
         hostLocalDirty = false
-        void writeHost()
+        hostLanguageDirty = false
+        if (writeConfig) void writeHost()
+        if (writeLanguage) void writeHostLanguage()
         notifyPage()
         return
       }
@@ -1411,17 +1993,28 @@ window.__ModuleLoader__.load({
         return
       }
       adoptHost(snapshot)
+      syncComputedLibrary()
     }
 
     /**
-     * Write the whole document and language preference to the Host, one field
-     * per path op. The language stays outside the exportable keymap document.
+     * Write only the four current-configuration fields to the Host. The
+     * language and the scheme library have their own write intents, so a
+     * current-config save never restates (and cannot clobber) either of them.
      * @param target - the document to write; defaults to the live one.
-     * @param targetLanguage - the preference to write; defaults to the live one.
+     * @param options - optional `{ expectedRevision, intent }`.
      * @returns whether the Host accepted the write.
      */
-    async function writeHost(target = liveConfig(), targetLanguage = languagePreference) {
+    async function writeHost(target = liveConfig(), options = {}) {
       if (hostForm === null || hostStatus !== 'ready') return false
+      const intent = Object.prototype.hasOwnProperty.call(options, 'intent')
+        ? options.intent
+        : hostApplyIntent
+      if (!Object.prototype.hasOwnProperty.call(options, 'intent')) hostApplyIntent = null
+      const expectedRevision = typeof options.expectedRevision === 'number'
+        ? options.expectedRevision
+        : (intent !== null && intent !== undefined && typeof intent.expectedRevision === 'number'
+            ? intent.expectedRevision
+            : undefined)
       hostPending += 1
       try {
         const accepted = await hostForm.mutate([
@@ -1437,6 +2030,47 @@ window.__ModuleLoader__.load({
               shiftEnter: [...target.extras.shiftEnter],
             },
           },
+        ], expectedRevision)
+        hostRejected = accepted === false
+        hostOffline = false
+        if (intent !== null && intent !== undefined && intent.kind === 'scheme') {
+          if (schemesApplyNotice !== null && schemesApplyNotice.token === intent.token) {
+            schemesApplyNotice.pending = false
+            schemesApplyNotice.accepted = accepted !== false
+          }
+          if (accepted === false) hostLocalDirty = true
+        }
+        return accepted !== false
+      } catch {
+        hostOffline = true
+        hostRejected = false
+        if (intent !== null && intent !== undefined && intent.kind === 'scheme') {
+          if (schemesApplyNotice !== null && schemesApplyNotice.token === intent.token) {
+            schemesApplyNotice.pending = false
+            schemesApplyNotice.accepted = false
+          }
+          hostLocalDirty = true
+        }
+        return false
+      } finally {
+        hostPending -= 1
+        syncHost()
+        notifyPage()
+      }
+    }
+
+    /**
+     * Write only the plugin interface language. Never restates the keymap or
+     * the scheme library, so an older snapshot of those cannot overwrite a
+     * concurrent window's changes.
+     * @param targetLanguage - preference to write; defaults to the live one.
+     * @returns whether the Host accepted the write.
+     */
+    async function writeHostLanguage(targetLanguage = languagePreference) {
+      if (hostForm === null || hostStatus !== 'ready') return false
+      hostPending += 1
+      try {
+        const accepted = await hostForm.mutate([
           { op: 'set', path: ['language'], value: normalizeLanguagePreference(targetLanguage) },
         ])
         hostRejected = accepted === false
@@ -1473,6 +2107,21 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /** Queue the language-only Host write for this task. */
+    function scheduleLanguageHostWrite() {
+      if (hostForm === null) return
+      if (hostStatus !== 'ready') {
+        hostLanguageDirty = true
+        return
+      }
+      if (hostLanguageWriteQueued) return
+      hostLanguageWriteQueued = true
+      queueMicrotask(() => {
+        hostLanguageWriteQueued = false
+        void writeHostLanguage()
+      })
+    }
+
     /**
      * Follow this plugin's own settings row.
      * @param configForms - the settings forms service.
@@ -1485,13 +2134,36 @@ window.__ModuleLoader__.load({
       } catch {
         form = null
       }
-      if (form === null || form === undefined || typeof form.subscribe !== 'function') return () => {}
+      if (form === null || form === undefined || typeof form.subscribe !== 'function') {
+        hostForm = null
+        hostStatus = 'unavailable'
+        syncSchemesFromHost(null)
+        return () => {}
+      }
       hostForm = form
+      // A fresh attachment is a new Host-observation epoch: late answers from
+      // an earlier subscription must never write into this one.
+      schemesEpoch += 1
+      schemesPendingOps = 0
+      schemesQueue = Promise.resolve()
+      schemesUnknown = null
+      schemesHostMode = schemesLocalMode ? 'local' : 'pending'
+      schemesHostBasisRevision = null
+      // Seed from the last CONFIRMED Host mirror so a reload paints the named
+      // schemes before the Host answers; a local-mode library stays separate.
+      if (!schemesLocalMode) seedSchemesFromLocalMirror()
       // A fresh subscription starts from the document as it is now: an earlier
       // refusal says nothing about this one. A save that never reached the Host
       // is kept, because the document still has not seen it.
       hostRejected = false
       hostOffline = false
+      // An earlier transport failure (offline/unknown) does not survive a
+      // fresh subscription: the new snapshot is the new observation basis.
+      hostLocalDirty = false
+      hostLanguageDirty = false
+      schemesUnknown = null
+      // A fresh subscription starts from what the document now holds.
+      if (form.getSnapshot?.()?.status === 'ready') { hostStatus = 'ready' }
       const off = form.subscribe(syncHost)
       syncHost()
       return () => {
@@ -1501,6 +2173,22 @@ window.__ModuleLoader__.load({
         hostRevision = null
         hostPending = 0
         hostWriteQueued = false
+        hostLanguageWriteQueued = false
+        hostApplyIntent = null
+        hostLocalDirty = false
+        hostLanguageDirty = false
+        if (schemesApplyNotice !== null) {
+          schemesApplyNotice.pending = false
+          schemesApplyNotice.accepted = false
+          schemesApplyNotice.syncState = 'unknown'
+        }
+        schemesEpoch += 1
+        schemesPendingOps = 0
+        schemesQueue = Promise.resolve()
+        schemesHostMode = schemesLocalMode ? 'local' : 'pending'
+        schemesHostBasisRevision = null
+        schemesNextLibrary = null
+        if (!schemesLocalMode) syncSchemesFromHost(null)
         notifyPage()
       }
     }
@@ -3068,6 +3756,7 @@ window.__ModuleLoader__.load({
     function getStatus() {
       const composers = document.querySelectorAll(COMPOSER_SELECTOR).length
       const host = hostState()
+      syncComputedLibrary()
       return {
         plugin: PLUGIN_NAME,
         version: VERSION,
@@ -3088,6 +3777,21 @@ window.__ModuleLoader__.load({
         menuBlocks,
         host,
         hostRevision,
+        schemes: {
+          status: schemesLocalMode ? 'local' : schemesHostMode === 'host' ? 'host'
+            : hostStatus === 'loading' ? 'loading' : schemesParseError !== null ? 'invalid' : 'unavailable',
+          count: schemesPinned.length,
+          matching: [...schemeMatches],
+          writable: schemesWritable(),
+          pending: schemesPendingOps > 0,
+          unknown: schemesUnknown !== null,
+          apply: schemesApplyNotice === null ? null : {
+            id: schemesApplyNotice.id,
+            pending: schemesApplyNotice.pending === true,
+            accepted: schemesApplyNotice.accepted === true,
+            sync: schemesApplyNotice.syncState,
+          },
+        },
         language: {
           preference: languagePreference,
           resolved: activeLanguage(),
@@ -3235,6 +3939,90 @@ window.__ModuleLoader__.load({
         'row.enter': 'Enter',
         'row.ctrlEnter': 'Ctrl/Cmd+Enter',
         'row.shiftEnter': 'Shift+Enter',
+        'schemes.title': '键位方案库',
+        'schemes.count': '已保存 {count} / {max}',
+        'schemes.saveAs': '另存当前配置…',
+        'schemes.localTrial': '改用本机方案库',
+        'schemes.nameLabel': '方案名称',
+        'schemes.namePlaceholder': '给这套键位起个名字',
+        'schemes.nameCount': '{count} / {max} 个字符',
+        'schemes.confirmSave': '保存方案',
+        'schemes.rename': '重命名',
+        'schemes.confirmRename': '保存名称',
+        'schemes.overwrite': '覆盖',
+        'schemes.delete': '删除',
+        'schemes.cancel': '取消',
+        'schemes.apply': '应用',
+        'schemes.applying': '正在应用…',
+        'schemes.applied': '已应用',
+        'schemes.appliedLocal': '已在本机应用「{name}」，但 Host 尚未确认。当前仅本机生效，稍后会自动重试同步。',
+        'schemes.appliedLocalPending': '已在本机应用「{name}」，当前仅本机生效；Host 确认前不会修改方案库。',
+        'schemes.scope.current': '当前生效配置',
+        'schemes.scope.manual': '按当前未保存草稿的值',
+        'schemes.scope.label': '覆盖内容来源',
+        'schemes.scope.hint': '覆盖只会修改这套已保存的方案，不会改变当前生效配置。',
+        'schemes.currentTag': '当前匹配',
+        'schemes.aria.region': '键位方案库',
+        'schemes.aria.item': '方案：{name}',
+        'schemes.aria.actions': '对「{name}」的操作',
+        'schemes.aria.summary': '「{name}」的键位摘要',
+        'schemes.state.loading': '正在读取 Host 方案库…',
+        'schemes.state.unavailable': '当前 Host 尚未提供方案库，或尚未就绪。原有键位保存不受影响。',
+        'schemes.state.local': '本机模式：方案只保存在这个浏览器里，尚未同步到 Host；其他窗口和桌面端看不到。',
+        'schemes.state.invalid': 'Host 中的方案库无法识别，已按只读处理；当前键位不受影响。',
+        'schemes.state.readOnly': '当前 DSH 的 Host 暂时无法保存方案库，原有键位保存不受影响。',
+        'schemes.state.empty': '还没有保存的键位方案。另存当前配置后即可在这里切换。',
+        'schemes.state.full': '已保存 8 套方案。删除一套后才能再另存。',
+        'schemes.state.pending': '正在保存方案库…',
+        'schemes.state.unknown': '上次写入可能已到达 Host，无法确认结果。为了避免重复修改，方案库已暂停提交；请重新连接或重新打开设置读取 Host 状态。',
+        'schemes.state.localStorageFailed': '浏览器本地存储不可用，无法保存这套本机方案。',
+        'schemes.state.stale': '方案库已发生变化，请查看最新列表后再操作。',
+        'schemes.state.rejected': 'Host 拒绝了这次方案库修改，已显示最新状态；可以确认后重试。',
+        'schemes.state.hostUnavailable': 'Host 尚未就绪，方案库暂时只读。',
+        'schemes.state.unsupported': '当前 Host 不支持方案库。',
+        'schemes.state.unknownPending': '上次写入结果尚未确认，请重载后再试。',
+        'schemes.state.notFound': '这套方案已不存在，列表已更新。',
+        'schemes.error.empty': '名称不能为空。',
+        'schemes.error.tooLong': '名称最多 24 个字符。',
+        'schemes.error.invalid': '名称必须是文本。',
+        'schemes.error.duplicate': '已有同名方案，请换一个名称。',
+        'schemes.error.full': '最多保存 8 套方案，请先删除一套。',
+        'schemes.error.id': '无法生成方案标识，请重试。',
+        'schemes.error.unavailable': '安全随机数不可用，无法新建方案标识。',
+        'schemes.error.doc': '当前配置不是可保存的合法键位文档。',
+        'schemes.error.saveDraft': '请先点击「保存」，让当前草稿成为生效配置，再另存为方案。',
+        'schemes.confirm.applyTitle': '应用「{name}」并替换未保存的编辑？',
+        'schemes.confirm.applyBody': '当前还有未保存的手工键位编辑。应用这套方案后，当前生效键位和手工草稿都会更新为「{name}」的内容，未保存的编辑将丢失。',
+        'schemes.confirm.applyLocalNote': 'Host 尚未确认这套方案；应用只在本机生效。',
+        'schemes.confirm.overwriteTitle': '覆盖「{name}」？',
+        'schemes.confirm.overwriteBody': '将用{source}的内容替换这套方案已保存的键位。方案名称和位置保留，当前生效配置不变。',
+        'schemes.scope.currentText': '当前生效配置',
+        'schemes.scope.manualText': '当前未保存草稿',
+        'schemes.confirm.deleteTitle': '删除「{name}」？',
+        'schemes.confirm.deleteBody': '只删除这套已保存的方案；如果它是当前匹配，当前生效键位不会改变。',
+        'schemes.confirm.discardDraft': '丢弃未保存草稿',
+        'schemes.confirm.ok': '确认',
+        'schemes.confirm.overwriteOk': '确认覆盖',
+        'schemes.status.renamed': '方案名称已保存',
+        'schemes.status.deleted': '方案已删除',
+        'schemes.status.overwritten': '方案内容已覆盖',
+        'schemes.status.hostConfirmed': '已应用「{name}」，Host 已确认。',
+        'schemes.status.externalDraft': '当前生效配置已由其他窗口更新；本页还有未保存的手工草稿。',
+        'schemes.confirm.applyOk': '应用并替换',
+        'schemes.confirm.deleteOk': '删除',
+        'schemes.summary.title': '键位摘要',
+        'schemes.summary.off': '热关闭插件：交回 DSH 默认设置',
+        'schemes.summary.presetPlugin': '启用插件预设',
+        'schemes.summary.presetDsh': '同事预设 dsh（热关闭）',
+        'schemes.summary.rawTitle': '完整键位',
+        'schemes.summary.rawLine': 'Enter：{enter} · Ctrl/Cmd+Enter：{ctrl} · Shift+Enter：{shift}',
+        'schemes.summary.origDisabled': '已停用',
+        'schemes.summary.extras': '等价键：{list}',
+        'schemes.summary.noExtras': '无等价键',
+        'schemes.local.corrupt': '本机保存的方案库无法识别，已忽略。',
+        'schemes.local.reset': '清空损坏的本机方案库',
+        'schemes.tag.local': '本机模式',
+        'schemes.tag.host': 'Host 共享',
       },
       en: {
         'nav': 'Enter newline',
@@ -3335,6 +4123,90 @@ window.__ModuleLoader__.load({
         'row.enter': 'Enter',
         'row.ctrlEnter': 'Ctrl/Cmd+Enter',
         'row.shiftEnter': 'Shift+Enter',
+        'schemes.title': 'Key scheme library',
+        'schemes.count': 'Saved {count} / {max}',
+        'schemes.saveAs': 'Save current as…',
+        'schemes.localTrial': 'Use a local scheme library',
+        'schemes.nameLabel': 'Scheme name',
+        'schemes.namePlaceholder': 'Name this key scheme',
+        'schemes.nameCount': '{count} / {max} characters',
+        'schemes.confirmSave': 'Save scheme',
+        'schemes.rename': 'Rename',
+        'schemes.confirmRename': 'Save name',
+        'schemes.overwrite': 'Overwrite',
+        'schemes.delete': 'Delete',
+        'schemes.cancel': 'Cancel',
+        'schemes.apply': 'Apply',
+        'schemes.applying': 'Applying…',
+        'schemes.applied': 'Applied',
+        'schemes.appliedLocal': 'Applied "{name}" on this device, but the Host has not confirmed it yet. It is local-only for now and will sync again later.',
+        'schemes.appliedLocalPending': 'Applied "{name}" on this device only; the scheme library stays unchanged until the Host confirms.',
+        'schemes.scope.current': 'the currently active configuration',
+        'schemes.scope.manual': 'the current unsaved draft',
+        'schemes.scope.label': 'Overwrite with',
+        'schemes.scope.hint': 'Overwriting only changes this saved scheme; the active configuration stays as it is.',
+        'schemes.currentTag': 'Currently matches',
+        'schemes.aria.region': 'Key scheme library',
+        'schemes.aria.item': 'Scheme: {name}',
+        'schemes.aria.actions': 'Actions for "{name}"',
+        'schemes.aria.summary': 'Key summary for "{name}"',
+        'schemes.state.loading': 'Reading the Host scheme library…',
+        'schemes.state.unavailable': 'This Host does not provide a scheme library yet, or it is not ready. Saving the keymap is not affected.',
+        'schemes.state.local': 'Local mode: schemes live only in this browser and have not been synced to the Host; other windows and the desktop app cannot see them.',
+        'schemes.state.invalid': 'The scheme library in the Host cannot be recognized and is shown read-only; the active keymap is not affected.',
+        'schemes.state.readOnly': 'This DSH Host cannot save the scheme library right now; the ordinary keymap save is not affected.',
+        'schemes.state.empty': 'No saved key schemes yet. Save the current configuration as a scheme to switch here.',
+        'schemes.state.full': '8 schemes are saved. Delete one before saving another.',
+        'schemes.state.pending': 'Saving the scheme library…',
+        'schemes.state.unknown': 'The last write may have reached the Host, and its result cannot be confirmed. The library is paused to avoid duplicate changes; reconnect or reopen settings to read the Host state.',
+        'schemes.state.localStorageFailed': 'Browser local storage is unavailable, so this local scheme could not be saved.',
+        'schemes.state.stale': 'The scheme library has changed; review the latest list before acting.',
+        'schemes.state.rejected': 'The Host refused this library change and the latest state is shown; review it before trying again.',
+        'schemes.state.hostUnavailable': 'The Host is not ready; the scheme library is read-only for now.',
+        'schemes.state.unsupported': 'This Host does not support the scheme library.',
+        'schemes.state.unknownPending': 'The previous write is still unconfirmed; reload before trying again.',
+        'schemes.state.notFound': 'That scheme no longer exists; the list has been refreshed.',
+        'schemes.error.empty': 'A name is required.',
+        'schemes.error.tooLong': 'Names can be at most 24 characters.',
+        'schemes.error.invalid': 'The name must be text.',
+        'schemes.error.duplicate': 'A scheme with that name already exists; choose another name.',
+        'schemes.error.full': 'Up to 8 schemes can be saved; delete one first.',
+        'schemes.error.id': 'Could not generate a scheme id; try again.',
+        'schemes.error.unavailable': 'A secure random source is unavailable, so a new scheme id cannot be created.',
+        'schemes.error.doc': 'The current configuration is not a valid document to save.',
+        'schemes.error.saveDraft': 'Click Save first so the draft becomes the active configuration, then save it as a scheme.',
+        'schemes.confirm.applyTitle': 'Apply "{name}" and replace the unsaved edits?',
+        'schemes.confirm.applyBody': 'There are unsaved manual key edits. Applying this scheme updates the active keymap and the manual draft to "{name}"; the unsaved edits will be lost.',
+        'schemes.confirm.applyLocalNote': 'The Host has not confirmed this scheme yet; applying it takes effect on this device only.',
+        'schemes.confirm.overwriteTitle': 'Overwrite "{name}"?',
+        'schemes.confirm.overwriteBody': 'The saved keys of this scheme will be replaced with {source}. Its name and position stay, and the active configuration does not change.',
+        'schemes.scope.currentText': 'the active configuration',
+        'schemes.scope.manualText': 'the current unsaved draft',
+        'schemes.confirm.deleteTitle': 'Delete "{name}"?',
+        'schemes.confirm.deleteBody': 'Only this saved scheme is removed; if it is the current match, the active keymap stays unchanged.',
+        'schemes.confirm.discardDraft': 'Discard unsaved draft',
+        'schemes.confirm.ok': 'Confirm',
+        'schemes.confirm.overwriteOk': 'Overwrite',
+        'schemes.status.renamed': 'Scheme name saved',
+        'schemes.status.deleted': 'Scheme deleted',
+        'schemes.status.overwritten': 'Scheme contents overwritten',
+        'schemes.status.hostConfirmed': 'Applied "{name}"; the Host confirmed it.',
+        'schemes.status.externalDraft': 'The active configuration was updated by another window; this page still has an unsaved manual draft.',
+        'schemes.confirm.applyOk': 'Apply and replace',
+        'schemes.confirm.deleteOk': 'Delete',
+        'schemes.summary.title': 'Key summary',
+        'schemes.summary.off': 'Hot-disables the plugin: hands every key back to DSH defaults',
+        'schemes.summary.presetPlugin': 'Plugin preset enabled',
+        'schemes.summary.presetDsh': 'Preset dsh (hot-disabled)',
+        'schemes.summary.rawTitle': 'Full keymap',
+        'schemes.summary.rawLine': 'Enter: {enter} · Ctrl/Cmd+Enter: {ctrl} · Shift+Enter: {shift}',
+        'schemes.summary.origDisabled': 'Off',
+        'schemes.summary.extras': 'Extra keys: {list}',
+        'schemes.summary.noExtras': 'No extra keys',
+        'schemes.local.corrupt': 'The locally saved scheme library cannot be recognized and was ignored.',
+        'schemes.local.reset': 'Clear the damaged local library',
+        'schemes.tag.local': 'Local mode',
+        'schemes.tag.host': 'Shared via Host',
       },
     }
 
@@ -3396,7 +4268,7 @@ window.__ModuleLoader__.load({
       languagePreference = normalized
       persist(LANGUAGE_KEY, normalized)
       if (previousActive !== activeLanguage()) refreshLanguageSurface()
-      scheduleHostWrite()
+      scheduleLanguageHostWrite()
       notifyPage()
     }
 
@@ -3969,6 +4841,732 @@ window.__ModuleLoader__.load({
         lineHeight: '18px',
         color: 'var(--dsw-alias-label-tertiary)',
       },
+      schemesBox: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+        marginTop: '10px',
+        padding: '12px',
+        border: '0.5px solid var(--dsw-alias-border-l2)',
+        borderRadius: 'var(--dsw-radius-md)',
+        background: 'transparent',
+      },
+      schemesHead: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px' },
+      schemesCount: { margin: '0', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
+      schemesSpacer: { flex: '1 1 auto' },
+      schemeItem: {
+        display: 'flex', flexDirection: 'column', gap: '6px', padding: '10px 12px',
+        border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-md)',
+        background: 'var(--dsw-alias-bg-module-platform)',
+      },
+      schemeTop: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px' },
+      schemeName: {
+        display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px', minWidth: 0,
+        flex: '1 1 auto', fontSize: '13px', lineHeight: '20px', overflowWrap: 'anywhere',
+      },
+      schemeNameText: { fontWeight: '600', minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' },
+      schemeTag: {
+        flex: 'none', fontSize: '11px', lineHeight: '16px', padding: '1px 6px', borderRadius: '999px',
+        border: '0.5px solid var(--dsw-alias-state-success-primary)',
+        color: 'var(--dsw-alias-state-success-primary)', background: 'transparent',
+      },
+      schemeTagLocal: {
+        color: 'var(--dsw-alias-state-warn-primary)',
+        border: '0.5px solid var(--dsw-alias-state-warn-primary)',
+      },
+      schemeButtons: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginLeft: 'auto' },
+      schemeDanger: { color: 'var(--dsw-alias-state-error-primary)' },
+      schemeSummary: {
+        margin: '0', fontSize: '12px', lineHeight: '18px',
+        color: 'var(--dsw-alias-label-secondary)', overflowWrap: 'anywhere',
+      },
+      schemeDetails: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
+      schemeForm: {
+        display: 'flex', flexDirection: 'column', gap: '6px', padding: '10px 12px',
+        border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-md)',
+        background: 'var(--dsw-alias-bg-module-platform)',
+      },
+      schemeInput: {
+        width: '100%', boxSizing: 'border-box', height: '32px', padding: '0 10px',
+        border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-md)',
+        background: 'var(--dsw-alias-bg-module-platform)', color: 'var(--dsw-alias-label-primary)',
+        font: 'inherit', fontSize: '13px', lineHeight: '20px',
+      },
+      schemeInputInvalid: { borderColor: 'var(--dsw-alias-state-error-primary)' },
+      schemeSelect: {
+        height: '32px', padding: '0 10px', border: '0.5px solid var(--dsw-alias-border-l2)',
+        borderRadius: 'var(--dsw-radius-md)', background: 'var(--dsw-alias-bg-module-platform)',
+        color: 'var(--dsw-alias-label-primary)', font: 'inherit', fontSize: '13px', lineHeight: '20px',
+      },
+      schemeModalBackdrop: {
+        position: 'fixed', inset: '0', zIndex: 1300, display: 'flex',
+        alignItems: 'center', justifyContent: 'center', padding: '16px', background: 'rgba(0, 0, 0, 0.4)',
+      },
+      schemeModal: {
+        display: 'flex', flexDirection: 'column', gap: '10px', width: 'min(440px, 100%)',
+        maxWidth: '100%', padding: '16px', boxSizing: 'border-box',
+        borderRadius: 'var(--dsw-radius-lg, 12px)',
+        background: 'var(--dsw-alias-bg-level-1, var(--dsw-alias-bg-module-platform))',
+        color: 'var(--dsw-alias-label-primary)', boxShadow: 'var(--dsw-elevation-panel)',
+      },
+      schemeModalTitle: { margin: '0', fontSize: '15px', fontWeight: '600', lineHeight: '22px' },
+      schemeModalBody: {
+        margin: '0', fontSize: '13px', lineHeight: '20px',
+        color: 'var(--dsw-alias-label-secondary)', overflowWrap: 'anywhere',
+      },
+    }
+
+    /**
+     * Human summary of one scheme doc: preset and originals first, then
+     * extras. Full raw values are available in a details disclosure.
+     */
+    function schemeSummaryText(doc, t) {
+      if (doc.preset === 'dsh') return t('schemes.summary.off')
+      const byAction = new Map(ACTIONS.map(action => [action, []]))
+      for (const gesture of GESTURES) {
+        if (!doc.disabled[gesture.id]) byAction.get(doc.bindings[gesture.id]).push(gesture.keyCap)
+      }
+      const parts = []
+      for (const action of ACTIONS) {
+        const keys = byAction.get(action)
+        if (keys.length > 0) parts.push(`${keys.join(' + ')} → ${t(`action.${action}`)}`)
+      }
+      const allOff = GESTURES.every(gesture => doc.disabled[gesture.id])
+      const extraActions = []
+      for (const gesture of GESTURES) {
+        if (doc.extras[gesture.id].length > 0) {
+          const action = t(`action.${doc.bindings[gesture.id]}`)
+          if (!extraActions.includes(action)) extraActions.push(action)
+        }
+      }
+      const text = [parts.length > 0 ? parts.join(' · ') : t('schemes.summary.off')]
+      if (allOff && parts.length > 0) text.push(t('schemes.summary.origDisabled'))
+      if (extraActions.length > 0) text.push(extraActions.join(' / '))
+      return text.join(' · ')
+    }
+
+    /** Full raw values for the details disclosure. */
+    function schemeRawText(doc, t) {
+      const one = (gesture) => `${doc.disabled[gesture.id] ? `${t('schemes.summary.origDisabled')} ` : ''}${t(`action.${doc.bindings[gesture.id]}`)}`
+      const lines = [t('schemes.summary.rawLine', { enter: one(GESTURES[0]), ctrl: one(GESTURES[1]), shift: one(GESTURES[2]) })]
+      for (const gesture of GESTURES) {
+        const extras = doc.extras[gesture.id]
+        lines.push(extras.length === 0
+          ? `${gesture.keyCap}: ${t('schemes.summary.noExtras')}`
+          : `${gesture.keyCap} ${t('schemes.summary.extras', { list: extras.map(formatChord).join(', ') })}`)
+      }
+      return lines
+    }
+
+    const SCHEME_TRANSLATION = {
+      'scheme.name.invalid': 'schemes.error.invalid',
+      'scheme.name.empty': 'schemes.error.empty',
+      'scheme.name.tooLong': 'schemes.error.tooLong',
+      'scheme.name.duplicate': 'schemes.error.duplicate',
+      'scheme.invalid': 'schemes.error.doc',
+      'scheme.id.invalid': 'schemes.error.id',
+      'scheme.id.duplicate': 'schemes.error.id',
+      'scheme.id.unavailable': 'schemes.error.id',
+      'scheme.notFound': 'schemes.state.notFound',
+      'scheme.stale': 'schemes.state.stale',
+      'scheme.rejected': 'schemes.state.rejected',
+      'scheme.unknown': 'schemes.state.unknown',
+      'scheme.unknownPending': 'schemes.state.unknownPending',
+      'scheme.hostUnavailable': 'schemes.state.hostUnavailable',
+      'scheme.unsupported': 'schemes.state.unsupported',
+      'scheme.localStorageFailed': 'schemes.state.localStorageFailed',
+      'library.full': 'schemes.error.full',
+      'library.invalid': 'schemes.state.invalid',
+      'library.tooMany': 'schemes.error.full',
+    }
+
+    function schemeCodeText(code, t) {
+      const key = SCHEME_TRANSLATION[code]
+      if (key !== undefined) return t(key)
+      // Success/status codes are already translation keys of their own.
+      if (code === 'schemes.applied' || code === 'schemes.status.renamed' || code === 'schemes.status.deleted'
+        || code === 'schemes.status.overwritten' || code === 'schemes.status.hostConfirmed') return t(code)
+      if (typeof code === 'string' && /^(io\.|error\.)/.test(code)) return t(code)
+      return t('schemes.state.rejected')
+    }
+
+    /**
+     * Accessible confirmation dialog: Escape cancels, Tab stays inside.
+     * Keyboard handling is wired directly on the dialog element (onKeyDown)
+     * so it works in every DOM driver, including shallow test renderers; the
+     * cancelled dialog cannot leave a window-level key listener behind.
+     */
+    function SchemeDialog({ title, body, confirmLabel, confirmIsDanger, cancelLabel, onCancel, onConfirm }) {
+      const ref = useRef(null)
+      useEffect(() => {
+        const root = ref.current
+        if (!root) return undefined
+        try {
+          const list = [...root.querySelectorAll('button')].filter(el => !el.disabled)
+          if (list.length > 0) list[list.length - 1].focus()
+        } catch { /* focus is best-effort in the stubbed DOM */ }
+        return undefined
+      }, [])
+      const onDialogKeyDown = (event) => {
+        if (event.isComposing || event.keyCode === 229) return
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          onCancel()
+          return
+        }
+        if (event.key === 'Tab') {
+          const root = ref.current
+          if (!root) return
+          const list = [...root.querySelectorAll('button')].filter(el => !el.disabled)
+          if (list.length === 0) return
+          const active = typeof document !== 'undefined' ? document.activeElement : null
+          const index = list.indexOf(active)
+          if (event.shiftKey && index <= 0) { event.preventDefault(); list[list.length - 1].focus() }
+          else if (!event.shiftKey && index === list.length - 1) { event.preventDefault(); list[0].focus() }
+        }
+      }
+      return h('div', {
+        style: STYLE.schemeModalBackdrop,
+        onClick: (event) => { if (event.target === event.currentTarget) onCancel() },
+      }, h('div', {
+        ref,
+        role: 'alertdialog',
+        'aria-modal': 'true',
+        'aria-label': title,
+        tabIndex: -1,
+        onKeyDown: onDialogKeyDown,
+        style: STYLE.schemeModal,
+      },
+        h('h3', { style: STYLE.schemeModalTitle }, title),
+        h('p', { style: STYLE.schemeModalBody }, body),
+        h('div', { style: { ...STYLE.schemeButtons, marginLeft: '0', justifyContent: 'flex-end' } },
+          h('button', {
+            type: 'button',
+            'data-scheme-dialog': 'cancel',
+            style: { ...STYLE.smallButton, ...STYLE.secondary },
+            onClick: onCancel,
+          }, cancelLabel),
+          h('button', {
+            type: 'button',
+            'data-scheme-dialog': 'confirm',
+            style: { ...STYLE.smallButton, ...STYLE.secondary, ...(confirmIsDanger ? STYLE.schemeDanger : null) },
+            onClick: onConfirm,
+          }, confirmLabel))))
+    }
+
+    /**
+     * Named key-scheme section shown inside the existing Settings page.
+     * Inline create/rename editors keep the typed name on failure; overwrite,
+     * delete and replacing an unsaved draft use accessible confirmations.
+     */
+    function SchemeLibrarySection(props) {
+      const { t, draft, draftDirty, targetRef, draftPreset } = props
+      const syncVersion = props.syncVersion ?? 0
+      const [, setTick] = useState(0)
+      const [editing, setEditing] = useState(null)
+      const [creating, setCreating] = useState(false)
+      const [newName, setNewName] = useState('')
+      const [createError, setCreateError] = useState(null)
+      const [confirming, setConfirming] = useState(null)
+      const [busy, setBusy] = useState(null)
+      const [notice, setNotice] = useState(null)
+      const [scopes, setScopes] = useState({})
+      const rootRef = useRef(null)
+      const rerender = () => setTick(tick => tick + 1)
+      const wasDirtyRef = useRef(draftDirty)
+      const iterRef = useRef(0)
+      iterRef.current += 1
+      const runKey = iterRef.current
+      const mountedRef = useRef(true)
+      const requestsRef = useRef({ create: 0, rename: 0, write: 0 })
+      useEffect(() => () => { mountedRef.current = false }, [])
+
+      useEffect(() => subscribePage(rerender), [])
+      useEffect(() => {
+        // The draft was replaced by an action outside the library: close any
+        // open confirmation that referred to the old draft. Inside the page,
+        // syncVersion only changes on save/discard/import/preset/restore —
+        // never on an ordinary keystroke or on the draft being edited.
+        setConfirming(current => (current !== null && current.kind === 'apply' ? null : current))
+      }, [syncVersion])
+      // Track the last external replacement explicitly so editing afterwards
+      // still finds the current manual draft in the overwrite source.
+      useEffect(() => {
+        // Another window's Host adoption can change the live config while this
+        // page still holds an unsaved manual draft (draftDirty is true before
+        // and after). Surface that rather than silently replacing the draft.
+        if (draftDirty && wasDirtyRef.current && schemesApplyNotice === null) {
+          setNotice(current => current?.code === 'schemes.status.externalDraft' ? current : { kind: 'warn', code: 'schemes.status.externalDraft' })
+        }
+        wasDirtyRef.current = draftDirty
+      }, [draftDirty])
+
+      // Draft+preset as seen by this render. This runs after all hooks and
+      // before any handler closure is created, so a confirmation always uses
+      // the values of the render in which it was opened.
+      let draftSourceDoc = null
+      try {
+        // The surrounding page passes its own draft preset switch; fall back
+        // to the live preset when the section is rendered standalone.
+        const chosenPreset = draftPreset === 'dsh' || draftPreset === 'plugin' ? draftPreset : preset
+        draftSourceDoc = { ...copyConfig(draft), preset: chosenPreset }
+      } catch { draftSourceDoc = null }
+      const freshDraftSource = draftSourceDoc
+      const library = currentLibrary()
+      const full = library.length >= SCHEMES_MAX_COUNT
+      const localMode = schemesLocalMode
+      const localMirror = localMode ? readSchemeMirror(SCHEMES_LOCAL_KEY) : null
+      const localCorrupt = localMode && localMirror !== null && localMirror.status === 'corrupt'
+      const snapshot = readHostSnapshot()
+      const hostHasSchemes = hostForm !== null && hostStatus === 'ready'
+        && isPlainData(snapshot?.value) && Object.hasOwn(snapshot.value, 'schemes')
+      const allowWrites = localMode ? !localCorrupt && !schemesBlocked() : schemesWritable()
+      const canApply = busy === null && (localMode ? !localCorrupt : (hostStatus === 'ready' || schemesApplyNotice !== null))
+      const sourceOptions = [
+        { value: 'current', label: t('schemes.scope.current') },
+        { value: 'manual', label: t('schemes.scope.manual') },
+      ]
+
+      const focusRoot = () => {
+        try {
+          const root = rootRef.current
+          const target = root && typeof root.querySelector === 'function'
+            ? (root.querySelector('[data-scheme-save-trigger]') ?? root.querySelector('input,button'))
+            : null
+          if (target && typeof target.focus === 'function') { target.focus(); return }
+        } catch { /* no DOM focus */ }
+        try {
+          const fallback = targetRef && targetRef.current
+          if (fallback && typeof fallback.focus === 'function') fallback.focus()
+        } catch { /* ignore */ }
+      }
+
+      const beginCreate = () => {
+        if (!allowWrites || full || busy !== null) return
+        if (schemesPendingOps > 0) return
+        setEditing(null)
+        setConfirming(null)
+        setNewName('')
+        setCreateError(null)
+        setCreating(true)
+      }
+
+      const cancelCreate = () => {
+        setCreating(false)
+        setNewName('')
+        setCreateError(null)
+        focusRoot()
+      }
+
+      const submitCreate = () => {
+        if (busy !== null || !allowWrites) return
+        const parsedName = parseSchemeName(newName)
+        if (!parsedName.ok) { setCreateError(parsedName.code); return }
+        if (full) { setCreateError('library.full'); return }
+        let id = null
+        try { id = createSchemeId(library) } catch { id = null }
+        if (id === null) { setCreateError('scheme.id.unavailable'); return }
+        setBusy('create')
+        setNotice(null)
+        const requestKey = ++requestsRef.current.create
+        Promise.resolve(submitSchemeAction({ type: 'create', id, name: parsedName.name, doc: liveConfig() })).then((result) => {
+          // State decisions check only that this editor is still mounted and
+          // the request belongs to this mounted section (a newer render may
+          // have happened while awaiting; that must not discard the answer).
+          if (!mountedRef.current || requestKey !== requestsRef.current.create) return
+          if (result?.ok !== true) { setBusy(null); setCreateError(result?.code ?? 'scheme.unknown'); return }
+          setBusy(null)
+          setCreating(false)
+          setNewName('')
+          setCreateError(null)
+          setNotice({ kind: 'ok', code: 'schemes.applied' })
+        }).catch(() => { if (mountedRef.current && requestKey === requestsRef.current.create) { setBusy(null); setCreateError('scheme.unknown') } })
+          .finally(() => { rerender() })
+      }
+
+      const beginRename = (item) => {
+        if (!allowWrites || busy !== null) return
+        setCreating(false)
+        setConfirming(null)
+        setEditing({ id: item.id, value: item.name, error: null })
+      }
+
+      const submitRename = () => {
+        if (editing === null || busy !== null || !allowWrites) return
+        const parsedName = parseSchemeName(editing.value)
+        if (!parsedName.ok) { setEditing(current => (current ? { ...current, error: parsedName.code } : current)); return }
+        const target = editing.id
+        setBusy('rename')
+        setNotice(null)
+        const requestKey = ++requestsRef.current.rename
+        Promise.resolve(submitSchemeAction({ type: 'rename', id: target, name: parsedName.name })).then((result) => {
+          if (!mountedRef.current || requestKey !== requestsRef.current.rename) return
+          if (result?.ok !== true) {
+            const code = result?.code ?? 'scheme.unknown'
+            setBusy(null)
+            setEditing(current => {
+              if (current && current.id === target) return { ...current, error: code }
+              setNotice({ kind: 'error', code })
+              return current
+            })
+            return
+          }
+          setEditing(null)
+          setBusy(null)
+          setNotice({ kind: 'ok', code: 'schemes.status.renamed' })
+          if (typeof targetRef?.focus === 'function') { try { targetRef.focus() } catch { /* focus is best-effort */ } }
+        }).catch(() => {
+          if (!mountedRef.current || requestKey !== requestsRef.current.rename) return
+          setBusy(null)
+          setEditing(current => (current ? { ...current, error: 'scheme.unknown' } : current))
+        }).finally(() => { rerender() })
+      }
+
+      const openOverwrite = (item) => {
+        if (!allowWrites || busy !== null) return
+        setCreating(false)
+        // Freeze the draft at the moment the dialog opens: the manual source
+        // is exactly what the user saw when they asked to overwrite.
+        setConfirming({
+          kind: 'overwrite', id: item.id, name: item.name,
+          draftSnapshot: freshDraftSource === null ? null : copyConfig(freshDraftSource),
+        })
+      }
+
+      const openDelete = (item) => {
+        if (!allowWrites || busy !== null) return
+        setCreating(false)
+        setConfirming({ kind: 'delete', id: item.id, name: item.name })
+      }
+
+      const runDialogConfirm = () => {
+        if (busy !== null) return
+
+        if (confirming === null || busy !== null) return
+        const current = confirming
+        if (current.kind === 'apply' && current.item !== undefined) {
+          const item = current.item
+          setConfirming(null)
+          cancelRecording()
+          setBusy(null)
+          // Re-check validity just before acting on the confirmed target.
+          const liveItem = currentLibrary().find(candidate => candidate.id === item.id)
+          if (liveItem === undefined || !sameSchemeValue(liveItem, item)) {
+            setNotice({ kind: 'error', code: 'scheme.stale' })
+            return
+          }
+          const doc = copyConfig(liveItem.doc)
+          const resolvedMode = localMode ? 'local' : (hostState() === 'synced' ? 'host' : 'local')
+          const params = {
+            id: liveItem.id,
+            name: liveItem.name,
+            pending: resolvedMode === 'host',
+            accepted: false,
+            syncState: resolvedMode === 'host' ? 'pending' : 'local',
+            expectedRevision: resolvedMode === 'host' && typeof readHostSnapshot()?.revision === 'number' ? readHostSnapshot().revision : undefined,
+            expectedDoc: doc,
+          }
+          // The intent object is one token shared by the apply notice and the
+          // deferred Host write so that a later, unrelated save cannot clear it.
+          const token = Symbol('scheme-apply')
+          const notice = { ...params, token }
+          schemesApplyNotice = notice
+          hostApplyIntent = { kind: 'scheme', token, id: liveItem.id, name: liveItem.name, expectedRevision: params.expectedRevision, expectedDoc: doc }
+          applyConfig(doc, hostApplyIntent)
+          if (resolvedMode !== 'host') {
+            hostLocalDirty = true
+            notifyPage()
+          }
+          setNotice(null)
+          return
+        }
+        if (current.kind === 'apply') return
+        setBusy(current.kind)
+        setNotice(null)
+        let action
+        if (current.kind === 'delete') action = { type: 'delete', id: current.id }
+        else if (current.kind === 'overwrite') {
+          const useManual = scopes[current.id] === 'manual'
+          let source = null
+          if (useManual) {
+            // The manual source is the draft exactly as it stood when the
+            // overwrite dialog opened; editing behind the modal cannot leak in.
+            source = current.draftSnapshot !== undefined ? current.draftSnapshot : draftSourceDoc
+            if (source !== null) source = copyConfig(source)
+          }
+          action = { type: 'overwrite', id: current.id, doc: source !== null ? source : liveConfig() }
+        } else return
+        const requestKey = ++requestsRef.current.write
+        Promise.resolve(submitSchemeAction(action)).then((result) => {
+          if (!mountedRef.current || requestKey !== requestsRef.current.write) return
+          if (result?.ok !== true) setNotice({ kind: 'error', code: result?.code ?? 'scheme.unknown' })
+          else if (current.kind === 'delete') setNotice({ kind: 'ok', code: 'schemes.status.deleted' })
+          else setNotice({ kind: 'ok', code: 'schemes.status.overwritten' })
+          setBusy(null)
+          setConfirming(null)
+        }).catch(() => {
+          if (!mountedRef.current || requestKey !== requestsRef.current.write) return
+          setBusy(null)
+          setNotice({ kind: 'error', code: 'scheme.unknown' })
+        }).finally(() => { rerender() })
+      }
+
+      const applyScheme = (item) => {
+        if (busy !== null) return
+        if (!localMode && hostStatus !== 'ready' && schemesApplyNotice === null) return
+        const currentItem = library.find(candidate => candidate.id === item.id)
+        if (currentItem === undefined || !sameSchemeValue(currentItem, item)) {
+          setNotice({ kind: 'error', code: 'scheme.stale' })
+          return
+        }
+        if (draftDirty) {
+          setConfirming({ kind: 'apply', id: currentItem.id, name: currentItem.name, item: currentItem })
+          return
+        }
+        runApplyNow(currentItem)
+      }
+
+      function runApplyNow(item) {
+        cancelRecording()
+        const resolvedMode = localMode ? 'local' : (hostState() === 'synced' ? 'host' : 'local')
+        const doc = copyConfig(item.doc)
+        const expectedRevision = resolvedMode === 'host' && typeof readHostSnapshot()?.revision === 'number' ? readHostSnapshot().revision : undefined
+        const token = Symbol('scheme-apply')
+        const notice = {
+          token, id: item.id, name: item.name,
+          pending: resolvedMode === 'host',
+          accepted: false,
+          syncState: resolvedMode === 'host' ? 'pending' : 'local',
+          expectedRevision,
+          expectedDoc: doc,
+        }
+        schemesApplyNotice = notice
+        const intent = { kind: 'scheme', token, id: item.id, name: item.name, expectedRevision, expectedDoc: doc }
+        hostApplyIntent = intent
+        applyConfig(doc, intent)
+        if (resolvedMode !== 'host') {
+          hostLocalDirty = true
+          notifyPage()
+        }
+        setNotice(null)
+        rerender()
+      }
+
+      const statusText = (() => {
+        if (busy === 'apply') return t('schemes.applying')
+        if (localCorrupt) return t('schemes.local.corrupt')
+        if (schemesPendingOps > 0 || busy === 'create' || busy === 'rename' || busy === 'overwrite' || busy === 'delete') return t('schemes.state.pending')
+        if (localMode) return t('schemes.state.local')
+        if (hostState() === 'offline') return t('storage.hostOffline')
+        if (schemesUnknown !== null) return t('schemes.state.unknown')
+        if (schemesParseError !== null) return t('schemes.state.invalid')
+        if (hostStatus === 'loading') return t('schemes.state.loading')
+        if (!hostHasSchemes) return t('schemes.state.unavailable')
+        if (full) return t('schemes.state.full')
+        if (library.length === 0) return t('schemes.state.empty')
+        return null
+      })()
+      // hostStatus 'ready' but the row is present without the schemes field is
+      // an unsupported Host (read-only); without a row it is simply loading.
+
+      const localNote = schemesApplyNotice !== null
+        ? (schemesApplyNotice.pending
+            ? h('p', { style: STYLE.rowWarn, role: 'status', 'data-scheme-local-note': 'true' },
+                t('schemes.appliedLocalPending', { name: schemesApplyNotice.name }))
+            : schemesApplyNotice.accepted === true
+              ? h('p', { style: STYLE.status, role: 'status', 'data-scheme-applied': 'true' },
+                  t('schemes.status.hostConfirmed', { name: schemesApplyNotice.name }))
+              : h('p', { style: STYLE.rowWarn, role: 'status', 'data-scheme-local-note': 'true' },
+                  t(schemesApplyNotice.syncState === 'local' ? 'schemes.appliedLocalPending' : 'schemes.appliedLocal', { name: schemesApplyNotice.name })))
+        : null
+
+      const dialog = confirming === null ? null
+        : confirming.kind === 'delete'
+          ? h(SchemeDialog, {
+              key: 'delete',
+              title: t('schemes.confirm.deleteTitle', { name: confirming.name }),
+              body: t('schemes.confirm.deleteBody'),
+              confirmLabel: t('schemes.confirm.deleteOk'),
+              confirmIsDanger: true,
+              cancelLabel: t('schemes.cancel'),
+              onCancel: () => { setConfirming(null); focusRoot() },
+              onConfirm: runDialogConfirm,
+            })
+        : confirming.kind === 'overwrite'
+          ? h(SchemeDialog, {
+              key: 'overwrite',
+              title: t('schemes.confirm.overwriteTitle', { name: confirming.name }),
+              body: h('span', null,
+                h('span', null, t('schemes.scope.hint')), h('br'),
+                h('label', { htmlFor: `composer-enter-newline-scheme-scope-${confirming.id}`, style: STYLE.schemesSummary }, t('schemes.scope.label')), ' ',
+                h('select', {
+                  id: `composer-enter-newline-scheme-scope-${confirming.id}`,
+                  style: STYLE.schemeSelect,
+                  value: scopes[confirming.id] ?? 'current',
+                  onChange: (event) => { setScopes({ ...scopes, [confirming.id]: event.target.value }) },
+                }, sourceOptions.map(option => h('option', { key: option.value, value: option.value }, option.label)))),
+              confirmLabel: t('schemes.confirm.overwriteOk'),
+              confirmIsDanger: false,
+              cancelLabel: t('schemes.cancel'),
+              onCancel: () => { setConfirming(null); focusRoot() },
+              onConfirm: runDialogConfirm,
+            })
+          : h(SchemeDialog, {
+              key: 'apply',
+              title: t('schemes.confirm.applyTitle', { name: confirming.name }),
+              body: localMode ? `${t('schemes.confirm.applyBody')} ${t('schemes.confirm.applyLocalNote')}` : t('schemes.confirm.applyBody'),
+              confirmLabel: t('schemes.confirm.applyOk'),
+              confirmIsDanger: false,
+              cancelLabel: t('schemes.cancel'),
+              onCancel: () => { setConfirming(null); focusRoot() },
+              onConfirm: () => {
+                const item = confirming.item
+                setConfirming(null)
+                const liveItem = currentLibrary().find(candidate => candidate.id === item.id)
+                if (liveItem === undefined || !sameSchemeValue(liveItem, item)) { setNotice({ kind: 'error', code: 'scheme.stale' }); return }
+                runApplyNow(liveItem)
+              },
+            })
+
+      return h('div', { ref: rootRef, style: STYLE.schemesBox, role: 'region', 'aria-label': t('schemes.aria.region'), 'data-scheme-library': 'true' },
+        h('div', { style: STYLE.schemesHead },
+          h('span', { style: { ...STYLE.sectionTitle, margin: '0' } }, t('schemes.title')),
+          h('span', { style: STYLE.schemesCount, role: 'status' }, t('schemes.count', { count: library.length, max: SCHEMES_MAX_COUNT })),
+          h('span', { style: STYLE.schemesSpacer }),
+          h('button', {
+            type: 'button',
+            'data-scheme-save-trigger': 'true',
+            style: { ...STYLE.smallButton, ...(allowWrites && !full && busy === null ? STYLE.secondary : STYLE.secondaryDisabled) },
+            disabled: !allowWrites || full || busy !== null,
+            onClick: beginCreate,
+          }, t('schemes.saveAs'))),
+        statusText === null ? null : h('p', { style: STYLE.schemesSummary, role: 'status', 'data-scheme-status': 'true' }, statusText),
+        localCorrupt ? h('div', null, h('button', {
+          type: 'button',
+          style: { ...STYLE.smallButton, ...STYLE.secondary },
+          onClick: () => { resetLocalSchemes(); rerender() },
+        }, t('schemes.local.reset'))) : null,
+        creating ? h('div', { style: STYLE.schemeForm }, h('label', {
+          htmlFor: 'composer-enter-newline-scheme-new',
+          style: STYLE.schemesSummary,
+        }, t('schemes.nameLabel')),
+          h('input', {
+            ref: (node) => { try { if (node && typeof node.focus === 'function') node.focus() } catch { /* ignore */ } },
+            id: 'composer-enter-newline-scheme-new',
+            type: 'text', value: newName, maxLength: 120,
+            'aria-label': t('schemes.nameLabel'),
+            'aria-invalid': createError === null ? undefined : true,
+            'aria-describedby': createError === null ? undefined : 'composer-enter-newline-scheme-new-error',
+            placeholder: t('schemes.namePlaceholder'),
+            style: { ...STYLE.schemeInput, ...(createError === null ? null : STYLE.schemeInputInvalid) },
+            onChange: (event) => { setNewName(event.target.value); setCreateError(null) },
+            onKeyDown: (event) => {
+              if (event.isComposing || event.keyCode === 229) return
+              if (event.key === 'Enter') { event.preventDefault(); submitCreate() }
+              if (event.key === 'Escape') { event.preventDefault(); cancelCreate() }
+            },
+          }),
+          createError === null ? null : h('p', { id: 'composer-enter-newline-scheme-new-error', style: STYLE.rowError, role: 'alert' }, schemeCodeText(createError, t)),
+          h('div', { style: STYLE.schemeButtons },
+            h('button', { type: 'button', style: { ...STYLE.smallButton, ...STYLE.secondary }, onClick: cancelCreate }, t('schemes.cancel')),
+            h('button', {
+              type: 'button',
+              style: { ...STYLE.smallButton, ...(allowWrites && busy === null ? STYLE.primary : STYLE.primaryDisabled) },
+              disabled: !allowWrites || busy !== null,
+              onClick: submitCreate,
+            }, t('schemes.confirmSave')))) : null,
+        library.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+          library.map(item => {
+            const itemMatches = schemeMatches.has(item.id)
+            const isEditing = editing !== null && editing.id === item.id
+            return h('div', { key: item.id, style: STYLE.schemeItem, 'data-scheme-id': item.id },
+              h('div', { style: STYLE.schemeTop },
+                h('div', { style: STYLE.schemeName, 'data-scheme-name': 'true' },
+                  h('span', { style: STYLE.schemeNameText }, item.name),
+                  itemMatches ? h('span', { style: STYLE.schemeTag, 'data-scheme-current': 'true' }, t('schemes.currentTag')) : null,
+                  localMode ? h('span', { style: { ...STYLE.schemeTag, ...STYLE.schemeTagLocal }, 'data-scheme-local-tag': 'true' }, t('schemes.tag.local')) : null),
+                h('div', { style: STYLE.schemeButtons, role: 'group', 'aria-label': t('schemes.aria.actions', { name: item.name }) },
+                  h('button', {
+                    type: 'button',
+                    style: { ...STYLE.smallButton, ...(canApply ? STYLE.secondary : STYLE.secondaryDisabled) },
+                    disabled: !canApply,
+                    'data-scheme-action': 'apply',
+                    'aria-label': `${t('schemes.apply')} ${item.name}`,
+                    onClick: () => { if (canApply) applyScheme(item) },
+                  }, busy === 'apply' ? t('schemes.applying') : t('schemes.apply')),
+                  h('button', {
+                    type: 'button',
+                    style: { ...STYLE.smallButton, ...(allowWrites ? STYLE.secondary : STYLE.secondaryDisabled) },
+                    disabled: !allowWrites || busy !== null,
+                    'data-scheme-action': 'rename',
+                    'aria-label': `${t('schemes.rename')} ${item.name}`,
+                    onClick: () => beginRename(item),
+                  }, t('schemes.rename')),
+                  h('button', {
+                    type: 'button',
+                    style: { ...STYLE.smallButton, ...(allowWrites ? STYLE.secondary : STYLE.secondaryDisabled) },
+                    disabled: !allowWrites || busy !== null,
+                    'data-scheme-action': 'overwrite',
+                    'aria-label': `${t('schemes.overwrite')} ${item.name}`,
+                    onClick: () => openOverwrite(item),
+                  }, t('schemes.overwrite')),
+                  h('button', {
+                    type: 'button',
+                    style: { ...STYLE.smallButton, ...(allowWrites ? { ...STYLE.secondary, ...STYLE.schemeDanger } : STYLE.secondaryDisabled) },
+                    disabled: !allowWrites || busy !== null,
+                    'data-scheme-action': 'delete',
+                    'aria-label': `${t('schemes.delete')} ${item.name}`,
+                    onClick: () => openDelete(item),
+                  }, t('schemes.delete')))),
+              h('p', { style: STYLE.schemeSummary, 'aria-label': t('schemes.aria.summary', { name: item.name }) }, schemeSummaryText(item.doc, t)),
+              h('details', { style: STYLE.schemeDetails },
+                h('summary', { 'data-scheme-raw': 'true' }, t('schemes.summary.rawTitle')),
+                schemeRawText(item.doc, t).map((line, index) => h('div', { key: `raw-${index}` }, line))),
+              isEditing ? h('div', { style: STYLE.schemeForm }, h('label', {
+                htmlFor: `composer-enter-newline-scheme-rename-${item.id}`, style: STYLE.schemesSummary,
+              }, t('schemes.nameLabel')),
+                h('input', {
+                  id: `composer-enter-newline-scheme-rename-${item.id}`,
+                  type: 'text', value: editing.value, maxLength: 120,
+                  'aria-label': t('schemes.nameLabel'),
+                  'aria-invalid': editing.error === null ? undefined : true,
+                  'aria-describedby': editing.error === null ? undefined : `composer-enter-newline-scheme-rename-error-${item.id}`,
+                  style: { ...STYLE.schemeInput, ...(editing.error === null ? null : STYLE.schemeInputInvalid) },
+                  onChange: (event) => { setEditing({ ...editing, value: event.target.value, error: null }) },
+                  onKeyDown: (event) => {
+                    if (event.isComposing || event.keyCode === 229) return
+                    if (event.key === 'Enter') { event.preventDefault(); submitRename() }
+                    if (event.key === 'Escape') { event.preventDefault(); setEditing(null); focusRoot() }
+                  },
+                }),
+                editing.error === null ? null : h('p', { id: `composer-enter-newline-scheme-rename-error-${item.id}`, style: STYLE.rowError, role: 'alert' }, schemeCodeText(editing.error, t)),
+                h('div', { style: STYLE.schemeButtons },
+                  h('button', { type: 'button', style: { ...STYLE.smallButton, ...STYLE.secondary }, onClick: () => { setEditing(null); focusRoot() } }, t('schemes.cancel')),
+                  h('button', {
+                    type: 'button', onClick: submitRename,
+                    style: { ...STYLE.smallButton, ...(busy === null ? STYLE.primary : STYLE.primaryDisabled) },
+                    disabled: busy !== null,
+                  }, t('schemes.confirmRename')))) : null)
+          })) : null,
+        notice !== null && notice.kind === 'error'
+          ? h('p', { style: STYLE.rowError, role: 'alert', 'data-scheme-feedback': 'true' }, schemeCodeText(notice.code, t))
+          : null,
+        notice !== null && notice.kind === 'ok'
+          ? h('p', { style: STYLE.status, role: 'status', 'data-scheme-feedback': 'true' }, schemeCodeText(notice.code, t))
+          : null,
+        notice !== null && notice.kind === 'warn' && notice.code === 'schemes.status.externalDraft'
+          ? h('p', { style: STYLE.rowWarn, role: 'status', 'data-scheme-warn': 'true' }, t('schemes.status.externalDraft'))
+          : null,
+        localNote,
+        !localMode && ((hostStatus === 'ready' && !hostHasSchemes && hostForm !== null && !schemesBlocked()) || hostStatus === 'unavailable')
+          ? h('div', { style: STYLE.schemeButtons }, h('button', {
+              type: 'button',
+              style: { ...STYLE.smallButton, ...STYLE.secondary },
+              onClick: () => { enableLocalSchemes(); rerender() },
+            }, t('schemes.localTrial')))
+          : null,
+        dialog)
     }
 
     /**
@@ -4186,6 +5784,10 @@ window.__ModuleLoader__.load({
       const [rowWarning, setRowWarning] = useState(null)
       const [armed, setArmed] = useState(null)
       const [saved, setSaved] = useState(false)
+      // Incremented whenever the draft is replaced by an action outside the
+      // scheme library (save/discard/import/preset/restore/adoption).
+      const [schemeSync, setSchemeSync] = useState(0)
+      const schemeTargetRef = useRef(null)
       const [ioText, setIoText] = useState('')
       // Store translation keys, not already-translated text: a status left on
       // screen when the interface language changes must switch with the page.
@@ -4527,6 +6129,7 @@ window.__ModuleLoader__.load({
       const discard = () => {
         disarm()
         setDraft(copyConfig(liveConfig()))
+        setSchemeSync(n => n + 1)
         setError(null)
         setRowError(null)
         setRowWarning(null)
@@ -4537,6 +6140,7 @@ window.__ModuleLoader__.load({
         disarm()
         applyConfig(defaultConfig())
         setDraft(copyConfig(liveConfig()))
+        setSchemeSync(n => n + 1)
         setPresetDraft(preset)
         setError(null)
         setRowError(null)
@@ -4557,6 +6161,7 @@ window.__ModuleLoader__.load({
         }
         applyConfig(next)
         setDraft(copyConfig(liveConfig()))
+        setSchemeSync(n => n + 1)
         setError(null)
         setRowError(null)
         setRowWarning(null)
@@ -4567,6 +6172,8 @@ window.__ModuleLoader__.load({
         disarm()
         applyConfig({ ...liveConfig(), preset: next })
         setPresetDraft(preset)
+        setDraft(copyConfig(liveConfig()))
+        setSchemeSync(n => n + 1)
         setError(null)
         setSaved(false)
         setIoStatus(null)
@@ -4604,6 +6211,7 @@ window.__ModuleLoader__.load({
         }
         applyConfig(result.config)
         setDraft(copyConfig(liveConfig()))
+        setSchemeSync(n => n + 1)
         setPresetDraft(preset)
         setError(null)
         setRowError(null)
@@ -4710,6 +6318,14 @@ window.__ModuleLoader__.load({
           h('div', { style: STYLE.statusText }, status),
           draftStatus === null ? null : h('div', { style: STYLE.statusDraft }, draftStatus),
           h('div', { style: STYLE.statusHost }, hostText)),
+        h(SchemeLibrarySection, {
+          t,
+          draft,
+          draftDirty: dirty,
+          draftPreset: presetDraft,
+          targetRef: schemeTargetRef,
+          syncVersion: schemeSync,
+        }),
         h('div', { style: STYLE.sectionTitle }, t('preset.title')),
         h('div', { style: STYLE.presetList, role: 'radiogroup', 'aria-label': t('preset.title') },
           h(PresetCard, {
@@ -4886,6 +6502,12 @@ window.__ModuleLoader__.load({
       __test: {
         DEFAULT_BINDINGS, DEFAULT_DISABLED, GESTURES, ORIGINAL_CHORDS, VERSION,
         CONFIG_KEY, LEGACY_BINDINGS_KEY, LEGACY_PRESET_KEY, SIDE_CHAT_KEY, HOST_NS, DISABLED,
+        SCHEMES_KEY, SCHEMES_LOCAL_KEY, SCHEMES_VERSION, SCHEMES_MAX_COUNT, SCHEMES_NAME_MAX,
+        SCHEME_ID_RE, SCHEMES_GESTURES,
+        isPlainData, hasExactDataKeys, schemeNameText, schemeNameKey, parseSchemeName,
+        parseSchemeDoc, parseSchemeEntry, parseSchemeLibrary, parseSchemeMirror, reduceSchemeLibrary,
+        matchingSchemeIds, schemeDeepCopy, sameSchemeValue, sameSchemeLibrary, createSchemeId,
+        submitSchemeAction, enableLocalSchemes, resetLocalSchemes, currentLibrary, schemesWritable,
         LANGUAGE_KEY, LANGUAGE_OPTIONS, DEFAULT_LANGUAGE,
         normalizeLanguagePreference, resolveSystemLanguage, activeLanguage, systemLanguage,
         setLanguagePreference, translate,

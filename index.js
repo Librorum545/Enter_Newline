@@ -27,13 +27,14 @@ import { fileURLToPath } from 'node:url'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import {
+  MAX_SCHEMES, ACTIONS, SCHEME_ID_PATTERN, isPlainObject, validateSchemesField,
+} from './schemes.js'
 
 /** Schema toolkit the Host itself uses to read plugin configs. */
 const SCHEMATERY = '@deepseek-ai/schemastery'
 /** This package's name, as it appears in a profile's node_modules. */
 const SELF = 'dsh-enter-newline'
-/** The three absolute actions a gesture can carry. */
-const ACTIONS = ['newline', 'steer', 'queue']
 /** Interface-language preferences; "system" lets the browser/OS language choose. */
 const LANGUAGES = ['system', 'zh', 'en']
 /** Directory holding this module, for the profile-link match. */
@@ -177,6 +178,29 @@ const Action = z === undefined
 const Language = z === undefined
   ? undefined
   : z.union(LANGUAGES.map(language => z.const(language)))
+/** The exact three gestures every scheme document configures. */
+const GestureMap = z === undefined
+  ? undefined
+  : (inner) => z.object({ enter: inner, ctrlEnter: inner, shiftEnter: inner }).required()
+/**
+ * Structural schema for one `{ id, name, doc }` scheme entry.
+ *
+ * The schema carries the wire shape (so settings.describe can serialise it);
+ * the stricter exact-key, Unicode-length, uniqueness and chord rules live in
+ * `schemes.js` and are enforced by the callable validation wrapper below.
+ */
+const SchemeEntry = z === undefined
+  ? undefined
+  : z.object({
+    id: z.string().pattern(SCHEME_ID_PATTERN).required(),
+    name: z.string().required(),
+    doc: z.object({
+      preset: z.union([z.const('plugin'), z.const('dsh')]).required(),
+      bindings: GestureMap(Action.required()).required(),
+      disabled: GestureMap(z.boolean().required()).required(),
+      extras: GestureMap(z.array(z.string()).required()).required(),
+    }).required(),
+  }).required()
 
 /**
  * Volatile user preferences, keyed by the names the plugin has always used.
@@ -186,7 +210,7 @@ const Language = z === undefined
  * inside the composer; `extras` holds the chords recorded for each row, in
  * recording order.
  */
-export const Config = z === undefined ? undefined : z.object({
+const baseConfig = z === undefined ? undefined : z.object({
   preset: z.union([z.const('plugin'), z.const('dsh')]).default('plugin').volatile(),
   enter: Action.default('newline').volatile(),
   ctrlEnter: Action.default('steer').volatile(),
@@ -208,7 +232,36 @@ export const Config = z === undefined ? undefined : z.object({
   // Plugin-level UI language, independent of DSH's own locale preference.
   // Missing values in older documents resolve to "system".
   language: Language.default('system').volatile(),
+  // Named key-scheme library added in 1.8.0. Missing on every pre-1.8
+  // document (resolves to an empty library); an existing value is validated
+  // as one whole unit by the callable wrapper below before it can persist.
+  schemes: z.array(SchemeEntry).max(MAX_SCHEMES).default([]).volatile(),
 })
+
+/**
+ * Volatile user preferences plus whole-library business validation.
+ *
+ * Schemastery's object resolvers are permissive about unknown keys, so the
+ * structural schema alone cannot enforce the 1.8.0 contract (exact key sets,
+ * unique ids and normalized names, Unicode code-point length, chord legality).
+ * The callable Proxy runs the shared pure validator before delegating to the
+ * schema; `toJSON()` still serialises the plain schema for clients, and a
+ * validation failure throws before `configEditor.edit` can persist anything.
+ */
+export const Config = z === undefined
+  ? undefined
+  : new Proxy(baseConfig, {
+      apply(target, thisArg, args) {
+        const candidate = args[0]
+        if (isPlainObject(candidate) && Object.hasOwn(candidate, 'schemes')) {
+          const checked = validateSchemesField(candidate.schemes)
+          if (!checked.ok) {
+            throw new TypeError(`[dsh-enter-newline] invalid schemes field: ${checked.code}`)
+          }
+        }
+        return Reflect.apply(target, thisArg, args)
+      },
+    })
 
 /**
  * @param ctx - the plugin context.

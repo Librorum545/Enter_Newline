@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - Unreleased yet
+
+### Added
+
+- 设置页新增「键位方案库」：最多保存 8 套四字段配置（`preset / bindings / disabled / extras`），每套可命名（24 个 Unicode 字符上限）、另存、重命名、覆盖、删除和应用。方案只保存当前已生效配置，不读取未保存草稿或导出/导入文本框；当前匹配按完整四块配置逐项比较，不靠方案 id 推断。
+- 枚举方案库通过同一 profile 的 Host 设置行 `schemes` 字段共享：每次库操作以读取时的 revision 作版本栅栏，仅提交 `schemes` 这一条路径；应用方案只走原有当前配置写入，不写库、不改界面语言。其他窗口的库修改会刷新列表和当前匹配，不自动改变当前生效键位。
+- 当前有未保存手工草稿时应用方案会先确认一次并点名方案；确认后当前生效配置和手工草稿一起更新，取消保持当前、草稿与库不变。覆盖与删除也须确认。确认框支持 Esc 取消和 Tab 焦点循环。
+- Host 不提供方案库或暂不可用时保留原有保存/草稿/导出，可显式切换到带标记的「本机模式」，只用本机存储保存并应用合法方案；应用时明确提示「仅本机，Host 未确认」，不会把本机库写入 Host，也不冒充跨窗口同步。
+- 写入 Host 失败或结果无法确认时，方案库停止继续提交新库操作并显示可读原因，保留已输入的名称；析构/重新挂载后忽略旧订阅的迟到回执。
+
+### Changed
+
+- Host 设置文档新增可选 volatile 字段 `schemes`（缺省解析为空库），Host 与客户端在写入前执行同一套业务规则（严格结构、名称规范、id 唯一、文档合法、最多 8 套）。旧 1.7.x 文档无需迁移。
+- Host 写操作按意图分离：当前四块、界面语言、方案库各自只提交自己的路径，不再在键位保存时连带覆盖其他偏好或方案库。
+- 诊断 API `getStatus()` 新增只读 `schemes` 状态；`getBindings()` 与导出/导入的 JSON 保持原四块结构，不包含方案名、id、方案库或语言。
+
 ## [1.7.2] - 2026-12-28
 
 ### Added

@@ -21,6 +21,11 @@ const React = {
   },
   // The page subscribes to the side-chat store; a stand-in runs the effect once
   // per mount (the harness re-renders by calling the component again).
+  useRef(initial) {
+    const slot = `ref-${hooks.index++}`
+    if (!(slot in hooks.store)) hooks.store[slot] = { current: initial }
+    return hooks.store[slot]
+  },
   useEffect(fn) {
     const slot = `effect-${hooks.index++}`
     if (hooks.effects.has(slot)) return
@@ -551,6 +556,8 @@ assert.deepEqual(Object.keys(zh).sort(), [
   'storage.host', 'storage.hostOffline', 'storage.hostRejected', 'storage.hostWaiting',
   'storage.localOnly', 'storage.volatile',
   'warn.altgr',
+  // 1.8.0 named key-scheme library copy.
+  ...Object.keys(zh).filter(key => key.startsWith('schemes.')),
 ].sort())
 assert.equal(zh['action.newline'], '换行', 'the action is called 换行, not 插入换行')
 assert.equal(zh['nav'], 'Enter 换行')
@@ -808,7 +815,7 @@ assert.equal(api.version, pkg.version, 'the API version matches package.json')
 assert.equal(first.plugin.__test.VERSION, pkg.version, 'the bundled VERSION constant matches package.json')
 assert.deepEqual(Object.keys(api.getStatus()).sort(), [
   'anchor', 'bindings', 'busyEnter', 'composers', 'disabled', 'extras', 'host', 'hostRevision',
-  'language', 'lastKey', 'menuBlocks', 'plugin', 'preset', 'sideChat', 'storage', 'version',
+  'language', 'lastKey', 'menuBlocks', 'plugin', 'preset', 'schemes', 'sideChat', 'storage', 'version',
 ])
 assert.deepEqual(api.getStatus().language, {
   preference: 'system', resolved: 'zh', system: 'zh',
@@ -1678,8 +1685,8 @@ await wait(0)
 assert.equal(early.hostForm.calls.length, 1, 'the pre-answer save is written once the row is ready')
 assert.deepEqual(
   early.hostForm.calls[0].map(op => op.path.join('.')),
-  ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras', 'language'],
-  'one mutation carries the whole document',
+  ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras'],
+  '1.8.0: one mutation carries the four keymap parts only; language and the scheme library have their own intents',
 )
 assert.deepEqual(
   fakeWindow.__dshEnterNewline.getStatus().bindings,
@@ -1707,7 +1714,7 @@ button(tree, '保存').props.onClick()
 await wait(0)
 assert.equal(hosted.hostForm.calls.length, writesBeforeSave + 1, 'one mutation per save')
 const saveOps = hosted.hostForm.calls.at(-1)
-assert.deepEqual(saveOps.map(op => op.path.join('.')), ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras', 'language'])
+assert.deepEqual(saveOps.map(op => op.path.join('.')), ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras'])
 assert.deepEqual(saveOps.map(op => op.value), [
   'plugin',
   'newline',
@@ -1715,7 +1722,6 @@ assert.deepEqual(saveOps.map(op => op.value), [
   'queue',
   { enter: false, ctrlEnter: false, shiftEnter: true },
   { enter: [], ctrlEnter: [], shiftEnter: [] },
-  'system',
 ])
 assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
 
@@ -1811,7 +1817,6 @@ assert.deepEqual(importing.hostForm.calls.at(-1).map(op => op.value), [
   'steer',
   { enter: false, ctrlEnter: true, shiftEnter: false },
   { enter: [], ctrlEnter: [], shiftEnter: ['Alt+Enter'] },
-  'system',
 ])
 
 // --- the chord recorder ----------------------------------------------------
@@ -2210,12 +2215,12 @@ assert.equal(textOf(rowRecordButtons(tree)[0]), dict['chord.record'])
   await wait(0)
   assert.equal(hostLanguage.hostForm.calls.length, 1, 'changing the language writes once')
   const languageOps = hostLanguage.hostForm.calls.at(-1)
-  assert.deepEqual(languageOps.at(-1), { op: 'set', path: ['language'], value: 'zh' })
   assert.deepEqual(
     languageOps.map(op => op.path.join('.')),
-    ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras', 'language'],
-    'the same full-document mutation carries the language',
+    ['language'],
+    '1.8.0: the language has its own single-field mutation and never restates the keymap or the scheme library',
   )
+  assert.deepEqual(languageOps[0], { op: 'set', path: ['language'], value: 'zh' })
   assert.equal(fakeWindow.__dshEnterNewline.getStatus().host, 'synced')
   assert.equal(hostLanguage.hostForm.snapshot.value.language, 'zh')
   hostLanguage.hostForm.emit({
@@ -2454,7 +2459,7 @@ assert.equal(textOf(rowRecordButtons(tree)[0]), dict['chord.record'])
   assert.equal(parts.npm.props.style.flex, 'none')
 
   // Version: plain, ordinary body-level grey text; it is not a heading, link or button.
-  assert.equal(textOf(parts.version), 'v1.7.2')
+  assert.equal(textOf(parts.version), 'v1.8.0')
   assert.equal(textOf(parts.version), `v${t.VERSION}`)
   assert.equal(parts.version.props.style.fontSize, '13px')
   assert.equal(parts.version.props.style.fontWeight, 400)
@@ -2857,7 +2862,7 @@ assert.equal(textOf(rowRecordButtons(tree)[0]), dict['chord.record'])
     assert.equal(textOf(langParts.preview), '变更日志')
     assert.equal(langParts.reveal.props['aria-label'], '在文件夹显示')
     assert.equal(textOf(langParts.tooltip), '在文件夹显示')
-    assert.equal(textOf(langParts.version), 'v1.7.2')
+    assert.equal(textOf(langParts.version), 'v1.8.0')
     await langParts.reveal.props.onClick()
     langTree = langSuite.render()
     assert.ok(textOf(langTree).includes(dictNow['changelog.revealFailed']))
@@ -2873,7 +2878,7 @@ assert.equal(textOf(rowRecordButtons(tree)[0]), dict['chord.record'])
     assert.equal(textOf(langParts.npm), 'npm')
     assert.equal(langParts.github.props.href, GITHUB_URL)
     assert.equal(langParts.npm.props.href, NPM_URL)
-    assert.equal(textOf(langParts.version), 'v1.7.2')
+    assert.equal(textOf(langParts.version), 'v1.8.0')
     assert.equal(langParts.reveal.props['aria-label'], 'Show in folder', 'the folder action is still enabled after a failed request')
     assert.ok(textOf(langTree).includes(enNow['changelog.revealFailed']), 'an existing failure message switches language')
     assert.equal(textOf(langTree).includes(dictNow['changelog.revealFailed']), false)

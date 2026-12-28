@@ -43,8 +43,8 @@ if (mod.Config === undefined) {
   const fields = fieldsOf(mod.Config)
   assert.deepEqual(
     Object.keys(fields),
-    ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras', 'language'],
-    'the four 1.5 fields, the two added in 1.6, and the language added in 1.7.1',
+    ['preset', 'enter', 'ctrlEnter', 'shiftEnter', 'disabled', 'extras', 'language', 'schemes'],
+    'the four 1.5 fields, the two added in 1.6, the language from 1.7.1 and the scheme library from 1.8.0 stay in order',
   )
   for (const [name, node] of Object.entries(fields)) {
     // A namespace without volatile fields is skipped by settings.describe and
@@ -64,7 +64,9 @@ if (mod.Config === undefined) {
   // The field names are the names the plugin has always used: adding fields is
   // what keeps an existing document valid without a migration.
   const parsed = mod.Config({})
-  assert.deepEqual(Object.keys(parsed).sort(), ['ctrlEnter', 'disabled', 'enter', 'extras', 'language', 'preset', 'shiftEnter'])
+  assert.deepEqual(Object.keys(parsed).sort(), ['ctrlEnter', 'disabled', 'enter', 'extras', 'language', 'preset', 'schemes', 'shiftEnter'])
+  assert.deepEqual(parsed.schemes.get(), [], 'a pre-1.8 document resolves an empty library without a migration')
+  assert.equal(fields.schemes.meta.volatile, true, 'the whole schemes field is volatile')
   assert.equal(parsed.language.get(), 'system')
   assert.deepEqual(parsed.disabled.get(), { enter: false, ctrlEnter: false, shiftEnter: false })
   assert.deepEqual(parsed.extras.get(), { enter: [], ctrlEnter: [], shiftEnter: [] })
@@ -96,6 +98,23 @@ if (mod.Config === undefined) {
     assert.equal(mod.Config({ language }).language.get(), language, `language=${language} is accepted`)
   }
   assert.throws(() => mod.Config({ language: 'fr' }), 'an unsupported interface language is refused')
+
+  // A valid 1.8.0 document round-trips its library unchanged.
+  const goodDoc = {
+    preset: 'plugin',
+    bindings: { enter: 'newline', ctrlEnter: 'queue', shiftEnter: 'steer' },
+    disabled: { enter: false, ctrlEnter: true, shiftEnter: false },
+    extras: { enter: ['Alt+Enter', 'Ctrl+M'], ctrlEnter: [], shiftEnter: ['Alt+Q'] },
+  }
+  const goodLibrary = [{
+    id: 's_7e0a0123456789abcdef01234567abcd',
+    name: '微信排版',
+    doc: goodDoc,
+  }]
+  const withSchemes = mod.Config({ schemes: goodLibrary })
+  assert.deepEqual(withSchemes.schemes.get(), goodLibrary, 'a valid scheme keeps id, name, order, disabled and extras')
+  assert.equal(withSchemes.preset.get(), 'plugin', 'the old fields keep their defaults')
+  assert.throws(() => mod.Config({ schemes: [{ ...goodLibrary[0], extra: 1 }] }), /scheme\.invalid/)
 }
 
 // apply(): the generated page is turned off for this plugin's own instance,
@@ -212,6 +231,7 @@ assert.doesNotThrow(() => mod.apply({
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-enter-newline-home-'))
 const copy = path.join(home, 'index.js')
 fs.copyFileSync(entry, copy)
+fs.copyFileSync(path.join(here, '..', 'schemes.js'), path.join(home, 'schemes.js'))
 const previousHome = process.env.DSH_HOME
 const previousCwd = process.cwd()
 process.env.DSH_HOME = home
@@ -251,7 +271,7 @@ try {
 
 // Packaging: the changelog is shipped under the same version the client and
 // diagnostics report. The tmp/ plans are intentionally outside the package.
-assert.equal(pkg.version, '1.7.2')
+assert.equal(pkg.version, '1.8.0')
 assert.ok(pkg.files.includes('CHANGELOG.md'), 'the root changelog is part of the npm package')
 assert.equal(pkg.files.some(entryName => String(entryName).startsWith('tmp/')), false)
 assert.equal(pkg.repository.url, 'https://github.com/Librorum545/Enter_Newline')

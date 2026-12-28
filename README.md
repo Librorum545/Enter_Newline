@@ -9,6 +9,7 @@
 - **官方快捷键速查**：在 DSH 自带的快捷键速查里显示当前生效的只读键位摘要，并提供一条跳转到本插件设置页的入口。
 - **配置跟着 profile 走**：配置存入 Host 设置文档，同一 profile 的桌面端和浏览器共用；浏览器本地存储作为离线缓存与回退，支持导出/导入 JSON。
 - **界面语言**：设置页可选跟随系统、中文或 English，只影响本插件，不改 DSH 的全局语言。
+- **命名方案库**：在当前设置页保存最多 8 套键位方案，可另存、重命名、覆盖、删除并一键应用；方案随同一 profile 的 Host 设置行共享，Host 无法保存时可在明确标注的本机模式下使用。
 
 ## 安装
 
@@ -39,6 +40,22 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
   - 停用原键且不挂等价键也行，只要其他行还能换行、发送；所有可用键都变成同一种动作时才会被拒。
   - 补全菜单有高亮候选时，停用的 Enter 仍然归菜单。
 - 「恢复插件预设」一键回到 Enter 换行、Ctrl/Cmd+Enter 插话发送、Shift+Enter 排队发送，同时清掉停用与等价键，点击后立即写盘。
+
+## 键位方案库
+
+设置页顶部状态框下方、原有「按键方案」卡之前有「键位方案库」区域，显示已保存数量（最多 8 套）和保存的条目。名称去掉首尾空白后必须非空且不超过 24 个 Unicode 字符，同名（不区分大小写并按 NFC 归一）会被拒绝。
+
+- **另存当前配置…**：保存当前已生效的四块配置（`preset`、`bindings`、`disabled`、`extras`），不会读取输入框里未保存的草稿，也不会取「导出 / 导入」文本框里的内容。每套方案有稳定的随机 id，只写库字段，不改变当前生效键位。
+- **应用**：把该套方案的完整四块配置复制为当前生效配置，立即影响键盘行为、当前匹配、Host 当前配置写入和官方快捷键摘要。应用不会再次写库。`preset: dsh` 的热关闭方案可以保存并在之后应用，切回插件配置的方案即可恢复原来的插件键位。
+- **未保存草稿**：当前手工编辑还有未保存改动时点「应用」会先出现一次点名该方案的确认；确认后当前键位和手工草稿都替换为该方案，取消则全部保留。确认框可用 `Esc` 取消，Tab 焦点限制在确认框内；确认后不会再次要求保存。
+- **重命名**：只改名称，保留 id、文档内容与顺序；失败时保留输入并给出原因。
+- **覆盖**：先确认覆盖目标，再选择「当前生效配置」或「按当前未保存草稿的值」作为来源。覆盖只修改目标方案，不改变当前生效配置，也不改变方案名称和位置。
+- **删除**：确认后只删除指定方案；当前生效键位不会改变。
+- **当前匹配**：按完整四块配置逐项比较（包含 `preset`、停用开关和等价键的顺序）；相同文档的不同方案可以同时显示为当前匹配，这只是一个派生标签，不是当前选中方案或数据库指针。手工编辑并保存、导入、切换预设或恢复预设后都会重新计算。
+- **共享与写入保护**：有 Host `schemes` 字段时，库的增删改通过只含 `schemes` 路径的单个受保护写入提交，并带读取时的 revision 作为期望版本（同一套 Host 的版本栅栏）；应用方案只写当前四块，不写库也不写界面语言。每次写入完成并读回确认后才更新确认镜像。另一窗口修改库后会刷新列表与匹配，但不会自动把方案应用到本机当前键位。写入结果无法确认时会暂停库写入并显示原因，不会自动重试。
+- **本机回退**：Host 不提供方案库或尚未就绪时，原键位保存、草稿和导出不受影响。可以在方案区点击「改用本机方案库」进入明确标注的「本机模式」：方案仅保存在当前浏览器的 `composer-enter-newline:schemes-local`（带版本信封），条目带「本机模式」标签；应用会立即生效并显示「仅本机 / Host 未确认」。本机模式不会把方案推送到 Host，也不会与其他窗口共享。
+- **导出 / 导入不变**：导出的 JSON 仍然只有 `preset / bindings / disabled / extras` 四个字段，不含方案库、名称、id 或界面语言；带额外字段的导入仍会被拒绝，且不改变当前配置和方案库。
+- **存储键**：方案库确认镜像使用 `composer-enter-newline:schemes`（`{ version: 1, schemes: [...] }`），与当前键位缓存和旧版键位迁移键分开；Host 不可写或读回不合法时不会清掉已有方案。
 
 ## 任意键位与录制
 
@@ -109,7 +126,7 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
 
     `extras` 是各行录制下来的组合键，按录制顺序排列。导入只接受这一种四字段文档：字段必须齐全且类型正确，每个组合键合法且只用一次，映射仍能换行和发送；任一项不满足都拒绝且不写存储。修饰键大小写会自动规范（如 `alt+enter` → `Alt+Enter`）。旧版的 `{ plugin, format: 1, … }` 信封和裸三键映射不再接受。
 
-- 「界面语言」位于「导出 / 导入」下方，可选「跟随系统 / 中文 / English」，默认跟随系统（系统语言为中文时显示中文，否则英文）。选择立即生效并保存，重载后保持，也写入同一 profile 的 Host 文档。它只影响本插件的设置页、导航项、快捷键速查中的摘要与跳转行及提示，不改变 DSH 自身的语言；语言偏好独立于键位，不写进导出的 JSON，切换语言不会改键位草稿，也不影响恢复预设或导入。
+- 「界面语言」位于「导出 / 导入」下方，可选「跟随系统 / 中文 / English」，默认跟随系统（系统语言为中文时显示中文，否则英文）。选择立即生效并保存，重载后保持，并只通过 `language` 字段写入同一 profile 的 Host 文档。它只影响本插件的设置页、导航项、快捷键速查中的摘要与跳转行、方案库文案及提示，不改变 DSH 自身的语言；语言偏好独立于键位和方案库，不写进导出的 JSON，切换语言不会改键位草稿、方案名称、库顺序或当前匹配，也不影响恢复预设或导入。
 
 - 「侧边对话（dsh-better-sidebar）」：旧版（0.33 及更早）启用时，只读显示它当前的发送键（`Enter 发送` 或 `Ctrl/Cmd+Enter 发送`），可打开「跟随本插件的映射」。两态下只同步“哪个键发送”：本插件 Enter 是换行时侧边栏用 Ctrl/Cmd+Enter 发送，Enter 是发送时侧边栏用 Enter 发送。0.34+ 已改用官方侧边对话的 Host composer，不再显示开关，由本插件的主映射直接接管。
 
@@ -117,10 +134,10 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
 
 | 层 | 位置 | 作用 |
 |---|---|---|
-| Host 设置文档 | `composer-enter-newline` 行的 `config`：`preset` + 三个动作字段 + `disabled` + `extras`；界面语言为 `language` | 唯一事实源，同一 profile 共用，可手改 YAML，随 profile 备份或迁移 |
-| 浏览器本地 | `composer-enter-newline:config`（键位文档，`bindings` 嵌一层）与 `composer-enter-newline:language` | 离线缓存与回退，Host 读不到时照常用，每次写入同步 |
+| Host 设置文档 | `composer-enter-newline` 行的 `config`：`preset` + 三个动作字段 + `disabled` + `extras`；界面语言为 `language`；方案库为可选的 `schemes` 数组（每项 `{ id, name, doc }`，`doc` 为完整四块配置） | 唯一事实源，同一 profile 共用，可手改 YAML，随 profile 备份或迁移；旧文档缺少 `schemes` 时读取为空库 |
+| 浏览器本地 | `composer-enter-newline:config`（键位文档，`bindings` 嵌一层）、`composer-enter-newline:language`、`composer-enter-newline:schemes`（Host 确认库的镜像）；本机模式另用 `composer-enter-newline:schemes-local` | 离线缓存与回退，Host 读不到时照常用，每次写入同步；两种方案存储分开，本机模式不会被误当 Host 已确认 |
 
-- 写入是乐观的：保存或切预设会立刻按新配置生效并写本地缓存，随后写 Host；Host 接受就显示「已同步」，拒绝或连不上则保留本地值并提示「Host 未接受写入 / 连不上 Host 设置」。下一次成功保存会把文档补上，不会用旧值把改动顶回去。
+- 写入是乐观的：保存或切预设会立刻按新配置生效并写本地缓存，随后只写当前四块的 Host 路径；Host 接受就显示「已同步」，拒绝或连不上则保留本地值并提示「Host 未接受写入 / 连不上 Host 设置」。下一次成功保存会把文档补上，不会用旧值把改动顶回去；方案库与界面语言各自使用单独的写入意图，不会被当前配置写入覆盖。
 - Host 不可用（`@deepseek-ai/schemastery` 没解析到或设置服务没挂载）时完全退回浏览器本地，页面显示「仅本浏览器」。Host 尚未就绪时做的保存只落本地，等它可用后再补写。
 - 浏览器存储也不可用时（如隐私模式、配额满），改动只在本次会话生效，页面会明说；之后只要有一次写入成功，提示自动撤掉。
 - 旧版浏览器存储只在新存储键缺失时读取一次，用来还原原来的配置并写入新键；不写 Host，也不删除旧键。
@@ -169,6 +186,7 @@ dsh plugin --profile web add github:Librorum545/Enter_Newline#<commit>
 - 官方快捷键速查的摘要注入与跳转依赖官方弹层结构（行标签、搜索区、设置导航等）。DSH 改版后若找不到锚点，会安静地不显示摘要、不拦截点击，主按键映射与设置页不受影响；此时仍可在官方弹层里录制官方快捷键，或直接在本插件设置页改键。`shortcuts` 服务不可用时仍会尝试显示只读摘要，但不提供跳转行与冲突检查。
 - 插件界面语言只覆盖本插件自己的界面与提示，不改变 DSH 的全局语言；只内置简体中文与英文，跟随系统时其他语言显示英文。快捷键冲突提示中的占用者名称由宿主按 DSH 自己的语言提供。
 - 标题栏的两个变更日志动作依赖较新的 DSH 可选能力（右侧栏 `sidebarRight.openResource` 与已挂载会话、设置页 `close` 回调、Host 认证只读路由、`remote.desktopFiles`）及随包交付的实际文件。本版按 DSH `0.3.0-rc.3` 核对接口并在隔离开发 web profile 验证，不外推为 `engines.dsh` 范围内每个旧版都具有同样能力；旧版缺少哪一项就只禁用对应段并说明原因，GitHub／npm／版本号与原有设置功能仍可使用。
+- 方案库的 Host 共享写入依赖 DSH 0.3.0-rc.3 的 `ConfigForm.mutate(ops, expectedRevision)` 版本栅栏与更新后的 Host 业务校验；旧 Host 未提供可写的 `schemes` 字段时只读显示原因，可显式改用本机模式，不冒充已跨窗口同步。已验证范围与隔离环境以 `tmp/compare/改进方案-1.8.0-验证记录.md` 的实际记录为准；Windows 桌面端独立 profile 和旧版 Host 组合未宣称通过。
 - 「插话/排队」依赖读取 `ui-conversation` 的 `busyEnter`，读不到时按 `queue` 处理；会话不支持插话时，「插话发送」由 composer 自行退化为排队；输入框为空且队列里已有消息时，走 Ctrl/Cmd 通道的动作会按 DSH 原生语义变成「插话全部排队消息」。
 - 配置随 profile 走，不同 profile（不同 `$DSH_HOME` 或 profile 名）各存一份；跨 profile 或跨机器请用导出/导入。
 - 侧边对话联动只适用于 `dsh-better-sidebar` 0.33 及更早版本，只同步“哪个键发送”：Shift+Enter 在侧边对话里始终换行，「停用」只作用于本插件的 composer，投影仍按 Enter 那一行的动作。它的客户端只在启动时读一次设置，写入后可能要刷新页面或重开面板；跟随期间若在侧边栏自己的设置里改发送键，本插件会视为你另有选择并自动关闭跟随。0.34+ 请直接依赖主映射。
@@ -215,6 +233,7 @@ window.__dshEnterNewline.inspect()        // 快照的格式化 JSON
 | `lastKey` | 最近一次命中的按键：`{ at, chord, gesture, decision }`；未命中的键不记录 |
 | `menuBlocks` | 被“菜单无高亮”吞掉的次数 |
 | `host` / `hostRevision` | Host 持久化状态（`synced` / `local` / `rejected` / `offline` / `unavailable`）及最近读到的 revision |
+| `schemes` | 命名方案库状态：`status`（`host` / `local` / `loading` / `invalid` / `unavailable`）、`count`、`matching`（与当前生效配置完全相同的方案 id）、`writable`、`pending`、`unknown` 以及最近一次具名应用的 `apply` 同步状态；只放状态与计数，不暴露库正文 |
 | `language` | `{ preference, resolved, system }`，分别是保存的偏好（`system` / `zh` / `en`）、当前实际使用的语言、按系统语言解析出的语言 |
 | `storage` | `host`（配置在 Host 文档里）/ `local`（只在本浏览器）/ `volatile`（浏览器存储也不可用，仅本次会话） |
 | `sideChat` | 侧边对话联动：`{ present, mode, follow, namespaces, unsupported, sync }`；`mode` 为 `enter` / `mod-enter` / `null`，`sync` 为 `off` / `on` / `rejected` / `conflict`，`unsupported` 表示检测到 0.34+ 已移除独立发送键设置 |
@@ -231,13 +250,15 @@ Host 半件（`index.js`、`cordis.patch.yml`、新增插件行）在进程启�
 
 ## 测试
 
-`npm test` 依次运行三组测试：
+`npm test` 依次运行以下测试：
 
 - `test/client.test.mjs`：用最小的 React 与 window 打桩运行 `client.js`，覆盖默认与自定义映射、`busyEnter` 变化、停用与等价键、chord 规范化与校验、录制器、输入法宽限、补全菜单三态、锚点失败安全、诊断 API、设置页交互与校验、设置页标题栏与分段「变更日志」入口、官方预览/桌面定位的能力降级与失败路径、导出/导入、配置切换、浏览器存储失败、Host 同步与回退、旧存储兼容、侧边对话联动、界面语言与中英文案。
 - `test/shortcut-reference.test.mjs`：用 happy-dom 的真实 DOM、事件与 `MutationObserver` 覆盖官方快捷键速查：摘要分组与停用行、搜索隐藏与恢复、跳转点击与退路、生命周期清理，以及录制时对官方可编辑命令、固定键位和平台修饰键的冲突检测。
-- `test/host.test.mjs`：验证 Host 半件的 `Config` 七个字段均为 volatile、默认值与类型校验、旧文档兼容、`settings.configure({ auto: false })` 绑定、认证只读 `CHANGELOG.md` 位置查询（仅报告自身安装旁的真实文件、缺失/无 webServer/路由冲突时安全降级），以及 `schemastery` 不可解析时隔离副本的降级加载。
+- `test/host.test.mjs`：验证 Host 半件 `Config` 的字段顺序与全部 volatile（含 1.8.0 的 `schemes`）、默认值与类型/业务校验、旧文档兼容、`settings.configure({ auto: false })` 绑定、认证只读 `CHANGELOG.md` 位置查询（仅报告自身安装旁的真实文件、缺失/无 webServer/路由冲突时安全降级），以及 `schemastery` 不可解析时隔离副本的降级加载。
+- `test/schemes.test.mjs`：让 Host 的 `schemes.js` 与浏览器半件内置的等价纯校验在同一语料上对照（名称边界、emoji/组合字符、id、重名规则、严格四块解析、非法/多余字段、8 套上限、四块相等才匹配），并验证 reducer 不改变输入、深拷贝、顺序与新 id。
+- `scripts/verify-180-dom.mjs`：在 happy-dom 真实 DOM 上加载 `client.js` 的真实设置页，驱动方案库的创建、名称校验、重命名、未保存草稿确认/取消（Esc）、应用、覆盖（手动草稿来源）、删除、`dsh` 与插件预设互切、界面语言隔离、导出/导入拒绝、外部 Host 刷新、拒绝后的输入保留、本机回退警告及双页面共享 Host 场景。
 
-这些测试使用打桩与 happy-dom，真实输入法、补全菜单和热加载仍需在浏览器中验证。
+真实浏览器（Edge）验证、隔离 dev-web profile 以及能力边界详情记录在 [1.8.0 验证记录](tmp/compare/改进方案-1.8.0-验证记录.md)。打桩与 DOM 驱动不能替代真实输入法、补全菜单和 HMR；这些能力的真实浏览器验证状态在记录中逐项标明。
 
 ## 许可证
 

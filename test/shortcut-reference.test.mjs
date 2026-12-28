@@ -36,6 +36,11 @@ const React = {
     }
     return [hooks.store[slot], set]
   },
+  useRef(initial) {
+    const slot = `ref-${hooks.index++}`
+    if (!(slot in hooks.store)) hooks.store[slot] = { current: initial }
+    return hooks.store[slot]
+  },
   useEffect(fn) {
     const slot = `effect-${hooks.index++}`
     if (hooks.effects.has(slot)) return
@@ -489,8 +494,8 @@ const flattenHostDoc = config => ({
 // === 1. One registered command + one read-only summary =====================
 {
   const env = mount()
-  assert.equal(pkg.version, '1.7.2')
-  assert.equal(env.test.VERSION, '1.7.2')
+  assert.equal(pkg.version, '1.8.0')
+  assert.equal(env.test.VERSION, '1.8.0')
   assert.equal(env.service.commands.size, 1, 'exactly one command is registered for this plugin')
   assert.equal(env.service.registerCalls.length, 1)
   const command = env.service.commands.get(JUMP_ID)

@@ -1,7 +1,7 @@
 {
   "name": "dsh-enter-newline",
-  "version": "1.7.2",
-  "description": "Two composer key configurations: the plugin configuration maps Enter to a line break, Ctrl/Cmd+Enter to steer and Shift+Enter to queue, records any number of extra chords per row, and can turn an original key off inside the composer; the default configuration hot-disables the plugin and hands every key back to DSH. The whole document lives in the Host settings document (one copy per profile, shared by the desktop app and every browser) with browser storage as the offline cache; includes a one-click restore of the plugin default and JSON export/import of the same document. Since 1.7 it also shows a read-only summary of the active keymap (including disabled originals and recorded extras) directly above its one editable jump row in DSH's official shortcut reference; clicking that row closes the reference and opens this plugin's Settings section instead of recording. Newly recorded extras are checked against DSH's official editable and fixed shortcuts and refused with the localized owner label on conflict. Since 1.7.1 the Settings page offers its own interface-language selector below export/import: Chinese, English, or Follow system (the default), persisted per profile without changing the rest of DSH.",
+  "version": "1.8.0",
+  "description": "Two composer key configurations: the plugin configuration maps Enter to a line break, Ctrl/Cmd+Enter to steer and Shift+Enter to queue, records any number of extra chords per row, and can turn an original key off inside the composer; the default configuration hot-disables the plugin and hands every key back to DSH. The whole document lives in the Host settings document (one copy per profile, shared by the desktop app and every browser) with browser storage as the offline cache; includes a one-click restore of the plugin default and JSON export/import of the same document. Since 1.7 it also shows a read-only summary of the active keymap (including disabled originals and recorded extras) directly above its one editable jump row in DSH's official shortcut reference; clicking that row closes the reference and opens this plugin's Settings section instead of recording. Newly recorded extras are checked against DSH's official editable and fixed shortcuts and refused with the localized owner label on conflict. Since 1.7.1 the Settings page offers its own interface-language selector below export/import: Chinese, English, or Follow system (the default), persisted per profile without changing the rest of DSH. Since 1.8.0 the same Settings page carries a named key-scheme library: up to 8 four-field schemes you can save, rename, overwrite, delete and apply in one click; the library is shared through the Host settings document, falls back to a clearly-labelled browser-local mode when the Host cannot store it, and never enters the portable export.",
   "license": "MIT",
   "author": "Librorum",
   "repository": {
@@ -38,7 +38,7 @@
     "happy-dom": "^15.11.7"
   },
   "scripts": {
-    "test": "node test/client.test.mjs && node test/shortcut-reference.test.mjs && node test/host.test.mjs",
+    "test": "node test/client.test.mjs && node test/shortcut-reference.test.mjs && node test/host.test.mjs && node test/schemes.test.mjs && node scripts/verify-180-dom.mjs",
     "prepublishOnly": "npm test"
   },
   "exports": {
@@ -52,6 +52,7 @@
     "CHANGELOG.md",
     "index.js",
     "client.js",
+    "schemes.js",
     "cordis.patch.yml",
     "README.md",
     "locale/*.json",
