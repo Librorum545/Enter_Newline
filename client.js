@@ -787,6 +787,9 @@ window.__ModuleLoader__.load({
      */
     function applyConfig(next, intent = null) {
       const normalized = normalizeConfig(next)
+      // An ordinary keymap change supersedes the confirmation of an earlier
+      // named-scheme apply; only a scheme apply itself carries a fresh notice.
+      if (intent === null) clearSchemeApplyNotice()
       preset = normalized.preset
       bindings = normalized.bindings
       disabled = normalized.disabled
@@ -1554,6 +1557,16 @@ window.__ModuleLoader__.load({
     let schemesUnknown = null
     /** Result of the last named-scheme apply, for local-only notices. */
     let schemesApplyNotice = null
+    /**
+     * Drop the named-scheme apply confirmation, either for every scheme or
+     * only for the one with the given id. Used when the applied scheme is
+     * deleted/changed, or when an ordinary keymap change supersedes it.
+     * @param id - scheme id to match, or null to clear unconditionally.
+     */
+    function clearSchemeApplyNotice(id = null) {
+      if (schemesApplyNotice === null) return
+      if (id === null || schemesApplyNotice.id === id) schemesApplyNotice = null
+    }
     /** Whether writes to the scheme library may be offered on this Host. */
     function schemesWritable() {
       return schemesHostMode === 'host'
@@ -1732,6 +1745,7 @@ window.__ModuleLoader__.load({
       const stored = writeSchemeMirror(SCHEMES_LOCAL_KEY, [])
       if (!stored) return { ok: false, code: 'scheme.localStorageFailed' }
       schemesPinned = []
+      clearSchemeApplyNotice()
       syncComputedLibrary()
       notifyPage()
       return { ok: true }
@@ -3562,7 +3576,7 @@ window.__ModuleLoader__.load({
       if (node === null) return
       node.textContent = shortcutT !== null
         ? shortcutT('shortcuts.fallback', { section: normalizeRowText(sectionLabel) })
-        : `已打开设置，请查看「${normalizeRowText(sectionLabel)}」`
+        : `已打开设置, 请查看「${normalizeRowText(sectionLabel)}」`
     }
 
     /** Empty the live region after a successful navigation. */
@@ -3851,19 +3865,19 @@ window.__ModuleLoader__.load({
         'project.changelog': '变更日志',
         'project.reveal': '在文件夹显示',
         'changelog.reason.loading': '正在读取变更日志的位置…',
-        'changelog.reason.missing': '当前安装中未找到 CHANGELOG.md，无法打开或定位变更日志',
-        'changelog.reason.hostUnavailable': 'Host 未提供变更日志位置查询，无法打开或定位变更日志',
-        'changelog.reason.hostOffline': '无法连接 Host 读取变更日志位置，请确认 Host 正在运行',
-        'changelog.reason.previewUnavailable': '当前 DSH 未提供官方文件预览，无法打开变更日志',
-        'changelog.reason.noSession': '当前没有已挂载的会话，无法打开官方文件预览',
-        'changelog.reason.closeUnavailable': '当前设置页无法在打开预览后收起，无法打开变更日志',
-        'changelog.reason.desktopMissing': '当前 DSH 版本不提供桌面文件定位能力，无法在文件夹显示',
+        'changelog.reason.missing': '当前安装中未找到 CHANGELOG.md, 无法打开或定位变更日志',
+        'changelog.reason.hostUnavailable': 'Host 未提供变更日志位置查询, 无法打开或定位变更日志',
+        'changelog.reason.hostOffline': '无法连接 Host 读取变更日志位置, 请确认 Host 正在运行',
+        'changelog.reason.previewUnavailable': '当前 DSH 未提供官方文件预览, 无法打开变更日志',
+        'changelog.reason.noSession': '当前没有已挂载的会话, 无法打开官方文件预览',
+        'changelog.reason.closeUnavailable': '当前设置页无法在打开预览后收起, 无法打开变更日志',
+        'changelog.reason.desktopMissing': '当前 DSH 版本不提供桌面文件定位能力, 无法在文件夹显示',
         'changelog.reason.desktopChecking': '正在检查桌面文件定位能力…',
         'changelog.reason.desktopUnsupported': '当前 Host 桌面不支持在文件资源管理器中显示文件',
-        'changelog.reason.desktopUnreachable': '无法确认 Host 的桌面文件定位能力，请稍后重试',
-        'changelog.previewFailed': '无法打开官方文件预览，请确认 DSH 的预览与读取服务可用',
-        'changelog.closeFailed': '预览已请求打开，但设置面板无法收起；请手动关闭设置查看',
-        'changelog.revealFailed': '无法在文件夹显示，请确认文件存在且 Host 仍在线后重试',
+        'changelog.reason.desktopUnreachable': '无法确认 Host 的桌面文件定位能力, 请稍后重试',
+        'changelog.previewFailed': '无法打开官方文件预览, 请确认 DSH 的预览与读取服务可用',
+        'changelog.closeFailed': '预览已请求打开, 但设置面板无法收起; 请手动关闭设置查看',
+        'changelog.revealFailed': '无法在文件夹显示, 请确认文件存在且 Host 仍在线后重试',
         'changelog.revealing': '正在打开文件夹…',
         'action.newline': '换行',
         'action.steer': '插话发送',
@@ -3894,9 +3908,8 @@ window.__ModuleLoader__.load({
         'sideChat.conflict': '侧边栏里被手动改成了别的模式, 跟随已自动关闭',
         'diagnostics.copy': '复制诊断',
         'shortcuts.title': '换行设置 (Enter-Newline)',
-        'shortcuts.disabled': '已停用（不换行、不发送）',
-        'shortcuts.fallback': '已打开设置，请查看「{section}」',
-        'shortcuts.hint': '新录制的等价键会同时检查 DSH 官方快捷键; 旧等价键不会自动回溯, 可重新录制以检查',
+        'shortcuts.disabled': '已停用 (不换行、不发送)',
+        'shortcuts.fallback': '已打开设置, 请查看「{section}」',
         'shortcuts.jump': '点击跳转到插件设置页',
         'storage.volatile': '浏览器存储不可用: 当前设置只在本次会话生效',
         'storage.host': '配置已同步到 Host 设置文档: 同一 profile 的桌面端与浏览器共用这一份',
@@ -3920,7 +3933,7 @@ window.__ModuleLoader__.load({
         'status.saved': '已保存',
         'language.title': '界面语言',
         'language.system': '跟随系统',
-        'language.hint': '跟随系统时，系统语言为中文则显示中文，其他情况显示英文',
+        'language.hint': '跟随系统时, 系统语言为中文则显示中文, 其他情况显示英文',
         'error.noNewline': '至少要有一个按键用于换行, 否则草稿无法换行',
         'error.allNewline': '所有可用按键都设为换行, 将无法用键盘发送草稿',
         'error.action': '有按键的动作无效, 请重新选择',
@@ -3941,7 +3954,7 @@ window.__ModuleLoader__.load({
         'row.shiftEnter': 'Shift+Enter',
         'schemes.title': '键位方案库',
         'schemes.count': '已保存 {count} / {max}',
-        'schemes.saveAs': '另存当前配置…',
+        'schemes.saveAs': '另存当前配置',
         'schemes.localTrial': '改用本机方案库',
         'schemes.nameLabel': '方案名称',
         'schemes.namePlaceholder': '给这套键位起个名字',
@@ -3955,71 +3968,70 @@ window.__ModuleLoader__.load({
         'schemes.apply': '应用',
         'schemes.applying': '正在应用…',
         'schemes.applied': '已应用',
-        'schemes.appliedLocal': '已在本机应用「{name}」，但 Host 尚未确认。当前仅本机生效，稍后会自动重试同步。',
-        'schemes.appliedLocalPending': '已在本机应用「{name}」，当前仅本机生效；Host 确认前不会修改方案库。',
+        'schemes.appliedLocal': '已在本机应用「{name}」, 但 Host 尚未确认. 当前仅本机生效, 稍后会自动重试同步',
+        'schemes.appliedLocalPending': '已在本机应用「{name}」, 当前仅本机生效; Host 确认前不会修改方案库',
         'schemes.scope.current': '当前生效配置',
         'schemes.scope.manual': '按当前未保存草稿的值',
         'schemes.scope.label': '覆盖内容来源',
-        'schemes.scope.hint': '覆盖只会修改这套已保存的方案，不会改变当前生效配置。',
+        'schemes.scope.hint': '覆盖只会修改这套已保存的方案, 不会改变当前生效配置',
         'schemes.currentTag': '当前匹配',
         'schemes.aria.region': '键位方案库',
-        'schemes.aria.item': '方案：{name}',
+        'schemes.aria.item': '方案: {name}',
         'schemes.aria.actions': '对「{name}」的操作',
         'schemes.aria.summary': '「{name}」的键位摘要',
         'schemes.state.loading': '正在读取 Host 方案库…',
-        'schemes.state.unavailable': '当前 Host 尚未提供方案库，或尚未就绪。原有键位保存不受影响。',
-        'schemes.state.local': '本机模式：方案只保存在这个浏览器里，尚未同步到 Host；其他窗口和桌面端看不到。',
-        'schemes.state.invalid': 'Host 中的方案库无法识别，已按只读处理；当前键位不受影响。',
-        'schemes.state.readOnly': '当前 DSH 的 Host 暂时无法保存方案库，原有键位保存不受影响。',
-        'schemes.state.empty': '还没有保存的键位方案。另存当前配置后即可在这里切换。',
-        'schemes.state.full': '已保存 8 套方案。删除一套后才能再另存。',
+        'schemes.state.unavailable': '当前 Host 尚未提供方案库, 或尚未就绪. 原有键位保存不受影响',
+        'schemes.state.local': '本机模式: 方案只保存在这个浏览器里, 尚未同步到 Host; 其他窗口和桌面端看不到',
+        'schemes.state.invalid': 'Host 中的方案库无法识别, 已按只读处理; 当前键位不受影响',
+        'schemes.state.readOnly': '当前 DSH 的 Host 暂时无法保存方案库, 原有键位保存不受影响',
+        'schemes.state.full': '已保存 8 套方案. 删除一套后才能再另存',
         'schemes.state.pending': '正在保存方案库…',
-        'schemes.state.unknown': '上次写入可能已到达 Host，无法确认结果。为了避免重复修改，方案库已暂停提交；请重新连接或重新打开设置读取 Host 状态。',
-        'schemes.state.localStorageFailed': '浏览器本地存储不可用，无法保存这套本机方案。',
-        'schemes.state.stale': '方案库已发生变化，请查看最新列表后再操作。',
-        'schemes.state.rejected': 'Host 拒绝了这次方案库修改，已显示最新状态；可以确认后重试。',
-        'schemes.state.hostUnavailable': 'Host 尚未就绪，方案库暂时只读。',
-        'schemes.state.unsupported': '当前 Host 不支持方案库。',
-        'schemes.state.unknownPending': '上次写入结果尚未确认，请重载后再试。',
-        'schemes.state.notFound': '这套方案已不存在，列表已更新。',
-        'schemes.error.empty': '名称不能为空。',
-        'schemes.error.tooLong': '名称最多 24 个字符。',
-        'schemes.error.invalid': '名称必须是文本。',
-        'schemes.error.duplicate': '已有同名方案，请换一个名称。',
-        'schemes.error.full': '最多保存 8 套方案，请先删除一套。',
-        'schemes.error.id': '无法生成方案标识，请重试。',
-        'schemes.error.unavailable': '安全随机数不可用，无法新建方案标识。',
-        'schemes.error.doc': '当前配置不是可保存的合法键位文档。',
-        'schemes.error.saveDraft': '请先点击「保存」，让当前草稿成为生效配置，再另存为方案。',
+        'schemes.state.unknown': '上次写入可能已到达 Host, 无法确认结果. 为了避免重复修改, 方案库已暂停提交; 请重新连接或重新打开设置读取 Host 状态',
+        'schemes.state.localStorageFailed': '浏览器本地存储不可用, 无法保存这套本机方案',
+        'schemes.state.stale': '方案库已发生变化, 请查看最新列表后再操作',
+        'schemes.state.rejected': 'Host 拒绝了这次方案库修改, 已显示最新状态; 可以确认后重试',
+        'schemes.state.hostUnavailable': 'Host 尚未就绪, 方案库暂时只读',
+        'schemes.state.unsupported': '当前 Host 不支持方案库',
+        'schemes.state.unknownPending': '上次写入结果尚未确认, 请重载后再试',
+        'schemes.state.notFound': '这套方案已不存在, 列表已更新',
+        'schemes.error.empty': '名称不能为空',
+        'schemes.error.tooLong': '名称最多 24 个字符',
+        'schemes.error.invalid': '名称必须是文本',
+        'schemes.error.duplicate': '已有同名方案, 请换一个名称',
+        'schemes.error.full': '最多保存 8 套方案, 请先删除一套',
+        'schemes.error.id': '无法生成方案标识, 请重试',
+        'schemes.error.unavailable': '安全随机数不可用, 无法新建方案标识',
+        'schemes.error.doc': '当前配置不是可保存的合法键位文档',
+        'schemes.error.saveDraft': '请先点击「保存」, 让当前草稿成为生效配置, 再另存为方案',
         'schemes.confirm.applyTitle': '应用「{name}」并替换未保存的编辑？',
-        'schemes.confirm.applyBody': '当前还有未保存的手工键位编辑。应用这套方案后，当前生效键位和手工草稿都会更新为「{name}」的内容，未保存的编辑将丢失。',
-        'schemes.confirm.applyLocalNote': 'Host 尚未确认这套方案；应用只在本机生效。',
+        'schemes.confirm.applyBody': '当前还有未保存的手工键位编辑. 应用这套方案后, 当前生效键位和手工草稿都会更新为「{name}」的内容, 未保存的编辑将丢失',
+        'schemes.confirm.applyLocalNote': 'Host 尚未确认这套方案; 应用只在本机生效',
         'schemes.confirm.overwriteTitle': '覆盖「{name}」？',
-        'schemes.confirm.overwriteBody': '将用{source}的内容替换这套方案已保存的键位。方案名称和位置保留，当前生效配置不变。',
+        'schemes.confirm.overwriteBody': '将用{source}的内容替换这套方案已保存的键位. 方案名称和位置保留, 当前生效配置不变',
         'schemes.scope.currentText': '当前生效配置',
         'schemes.scope.manualText': '当前未保存草稿',
         'schemes.confirm.deleteTitle': '删除「{name}」？',
-        'schemes.confirm.deleteBody': '只删除这套已保存的方案；如果它是当前匹配，当前生效键位不会改变。',
+        'schemes.confirm.deleteBody': '只删除这套已保存的方案; 如果它是当前匹配, 当前生效键位不会改变',
         'schemes.confirm.discardDraft': '丢弃未保存草稿',
         'schemes.confirm.ok': '确认',
         'schemes.confirm.overwriteOk': '确认覆盖',
         'schemes.status.renamed': '方案名称已保存',
         'schemes.status.deleted': '方案已删除',
         'schemes.status.overwritten': '方案内容已覆盖',
-        'schemes.status.hostConfirmed': '已应用「{name}」，Host 已确认。',
-        'schemes.status.externalDraft': '当前生效配置已由其他窗口更新；本页还有未保存的手工草稿。',
+        'schemes.status.hostConfirmed': '已应用「{name}」, Host 已确认',
+        'schemes.status.externalDraft': '当前生效配置已由其他窗口更新; 本页还有未保存的手工草稿',
         'schemes.confirm.applyOk': '应用并替换',
         'schemes.confirm.deleteOk': '删除',
         'schemes.summary.title': '键位摘要',
-        'schemes.summary.off': '热关闭插件：交回 DSH 默认设置',
+        'schemes.summary.off': '热关闭插件: 交回 DSH 默认设置',
         'schemes.summary.presetPlugin': '启用插件预设',
-        'schemes.summary.presetDsh': '同事预设 dsh（热关闭）',
+        'schemes.summary.presetDsh': '同事预设 dsh (热关闭)',
         'schemes.summary.rawTitle': '完整键位',
-        'schemes.summary.rawLine': 'Enter：{enter} · Ctrl/Cmd+Enter：{ctrl} · Shift+Enter：{shift}',
+        'schemes.summary.rawLine': 'Enter: {enter} · Ctrl/Cmd+Enter: {ctrl} · Shift+Enter: {shift}',
         'schemes.summary.origDisabled': '已停用',
-        'schemes.summary.extras': '等价键：{list}',
+        'schemes.summary.extras': '等价键: {list}',
         'schemes.summary.noExtras': '无等价键',
-        'schemes.local.corrupt': '本机保存的方案库无法识别，已忽略。',
+        'schemes.local.corrupt': '本机保存的方案库无法识别, 已忽略',
         'schemes.local.reset': '清空损坏的本机方案库',
         'schemes.tag.local': '本机模式',
         'schemes.tag.host': 'Host 共享',
@@ -4080,7 +4092,6 @@ window.__ModuleLoader__.load({
         'shortcuts.title': 'Enter newline settings (Enter-Newline)',
         'shortcuts.disabled': 'Off (no line break, no send)',
         'shortcuts.fallback': 'Settings opened; select "{section}".',
-        'shortcuts.hint': 'New extra keys are also checked against official DSH shortcuts; existing extras are not re-checked — record them again to check.',
         'shortcuts.jump': 'Click to open plugin settings',
         'storage.volatile': 'Browser storage is unavailable; this setting only lasts for this session.',
         'storage.host': 'Synced to the Host settings document: the desktop app and every browser on this profile share it.',
@@ -4125,7 +4136,7 @@ window.__ModuleLoader__.load({
         'row.shiftEnter': 'Shift+Enter',
         'schemes.title': 'Key scheme library',
         'schemes.count': 'Saved {count} / {max}',
-        'schemes.saveAs': 'Save current as…',
+        'schemes.saveAs': 'Save current as',
         'schemes.localTrial': 'Use a local scheme library',
         'schemes.nameLabel': 'Scheme name',
         'schemes.namePlaceholder': 'Name this key scheme',
@@ -4155,7 +4166,6 @@ window.__ModuleLoader__.load({
         'schemes.state.local': 'Local mode: schemes live only in this browser and have not been synced to the Host; other windows and the desktop app cannot see them.',
         'schemes.state.invalid': 'The scheme library in the Host cannot be recognized and is shown read-only; the active keymap is not affected.',
         'schemes.state.readOnly': 'This DSH Host cannot save the scheme library right now; the ordinary keymap save is not affected.',
-        'schemes.state.empty': 'No saved key schemes yet. Save the current configuration as a scheme to switch here.',
         'schemes.state.full': '8 schemes are saved. Delete one before saving another.',
         'schemes.state.pending': 'Saving the scheme library…',
         'schemes.state.unknown': 'The last write may have reached the Host, and its result cannot be confirmed. The library is paused to avoid duplicate changes; reconnect or reopen settings to read the Host state.',
@@ -5214,6 +5224,7 @@ window.__ModuleLoader__.load({
           }
           setEditing(null)
           setBusy(null)
+          clearSchemeApplyNotice(target)
           setNotice({ kind: 'ok', code: 'schemes.status.renamed' })
           if (typeof targetRef?.focus === 'function') { try { targetRef.focus() } catch { /* focus is best-effort */ } }
         }).catch(() => {
@@ -5301,8 +5312,13 @@ window.__ModuleLoader__.load({
         Promise.resolve(submitSchemeAction(action)).then((result) => {
           if (!mountedRef.current || requestKey !== requestsRef.current.write) return
           if (result?.ok !== true) setNotice({ kind: 'error', code: result?.code ?? 'scheme.unknown' })
-          else if (current.kind === 'delete') setNotice({ kind: 'ok', code: 'schemes.status.deleted' })
-          else setNotice({ kind: 'ok', code: 'schemes.status.overwritten' })
+          else {
+            // The applied scheme no longer exists or no longer has the same
+            // identity/contents: its green "applied" confirmation is stale.
+            clearSchemeApplyNotice(current.id)
+            if (current.kind === 'delete') setNotice({ kind: 'ok', code: 'schemes.status.deleted' })
+            else setNotice({ kind: 'ok', code: 'schemes.status.overwritten' })
+          }
           setBusy(null)
           setConfirming(null)
         }).catch(() => {
@@ -5364,21 +5380,24 @@ window.__ModuleLoader__.load({
         if (hostStatus === 'loading') return t('schemes.state.loading')
         if (!hostHasSchemes) return t('schemes.state.unavailable')
         if (full) return t('schemes.state.full')
-        if (library.length === 0) return t('schemes.state.empty')
         return null
       })()
       // hostStatus 'ready' but the row is present without the schemes field is
       // an unsupported Host (read-only); without a row it is simply loading.
 
-      const localNote = schemesApplyNotice !== null
-        ? (schemesApplyNotice.pending
+      const visibleApplyNotice = schemesApplyNotice !== null
+        && (schemesApplyNotice.pending === true || library.some(item => item.id === schemesApplyNotice.id))
+        ? schemesApplyNotice
+        : null
+      const localNote = visibleApplyNotice !== null
+        ? (visibleApplyNotice.pending
             ? h('p', { style: STYLE.rowWarn, role: 'status', 'data-scheme-local-note': 'true' },
-                t('schemes.appliedLocalPending', { name: schemesApplyNotice.name }))
-            : schemesApplyNotice.accepted === true
+                t('schemes.appliedLocalPending', { name: visibleApplyNotice.name }))
+            : visibleApplyNotice.accepted === true
               ? h('p', { style: STYLE.status, role: 'status', 'data-scheme-applied': 'true' },
-                  t('schemes.status.hostConfirmed', { name: schemesApplyNotice.name }))
+                  t('schemes.status.hostConfirmed', { name: visibleApplyNotice.name }))
               : h('p', { style: STYLE.rowWarn, role: 'status', 'data-scheme-local-note': 'true' },
-                  t(schemesApplyNotice.syncState === 'local' ? 'schemes.appliedLocalPending' : 'schemes.appliedLocal', { name: schemesApplyNotice.name })))
+                  t(visibleApplyNotice.syncState === 'local' ? 'schemes.appliedLocalPending' : 'schemes.appliedLocal', { name: visibleApplyNotice.name })))
         : null
 
       const dialog = confirming === null ? null
@@ -5399,7 +5418,7 @@ window.__ModuleLoader__.load({
               title: t('schemes.confirm.overwriteTitle', { name: confirming.name }),
               body: h('span', null,
                 h('span', null, t('schemes.scope.hint')), h('br'),
-                h('label', { htmlFor: `composer-enter-newline-scheme-scope-${confirming.id}`, style: STYLE.schemesSummary }, t('schemes.scope.label')), ' ',
+                h('label', { htmlFor: `composer-enter-newline-scheme-scope-${confirming.id}`, style: STYLE.schemeSummary }, t('schemes.scope.label')), ' ',
                 h('select', {
                   id: `composer-enter-newline-scheme-scope-${confirming.id}`,
                   style: STYLE.schemeSelect,
@@ -5441,7 +5460,7 @@ window.__ModuleLoader__.load({
             disabled: !allowWrites || full || busy !== null,
             onClick: beginCreate,
           }, t('schemes.saveAs'))),
-        statusText === null ? null : h('p', { style: STYLE.schemesSummary, role: 'status', 'data-scheme-status': 'true' }, statusText),
+        statusText === null ? null : h('p', { style: STYLE.schemesCount, role: 'status', 'data-scheme-status': 'true' }, statusText),
         localCorrupt ? h('div', null, h('button', {
           type: 'button',
           style: { ...STYLE.smallButton, ...STYLE.secondary },
@@ -5449,7 +5468,7 @@ window.__ModuleLoader__.load({
         }, t('schemes.local.reset'))) : null,
         creating ? h('div', { style: STYLE.schemeForm }, h('label', {
           htmlFor: 'composer-enter-newline-scheme-new',
-          style: STYLE.schemesSummary,
+          style: STYLE.schemeSummary,
         }, t('schemes.nameLabel')),
           h('input', {
             ref: (node) => { try { if (node && typeof node.focus === 'function') node.focus() } catch { /* ignore */ } },
@@ -5524,7 +5543,7 @@ window.__ModuleLoader__.load({
                 h('summary', { 'data-scheme-raw': 'true' }, t('schemes.summary.rawTitle')),
                 schemeRawText(item.doc, t).map((line, index) => h('div', { key: `raw-${index}` }, line))),
               isEditing ? h('div', { style: STYLE.schemeForm }, h('label', {
-                htmlFor: `composer-enter-newline-scheme-rename-${item.id}`, style: STYLE.schemesSummary,
+                htmlFor: `composer-enter-newline-scheme-rename-${item.id}`, style: STYLE.schemeSummary,
               }, t('schemes.nameLabel')),
                 h('input', {
                   id: `composer-enter-newline-scheme-rename-${item.id}`,
@@ -6318,14 +6337,6 @@ window.__ModuleLoader__.load({
           h('div', { style: STYLE.statusText }, status),
           draftStatus === null ? null : h('div', { style: STYLE.statusDraft }, draftStatus),
           h('div', { style: STYLE.statusHost }, hostText)),
-        h(SchemeLibrarySection, {
-          t,
-          draft,
-          draftDirty: dirty,
-          draftPreset: presetDraft,
-          targetRef: schemeTargetRef,
-          syncVersion: schemeSync,
-        }),
         h('div', { style: STYLE.sectionTitle }, t('preset.title')),
         h('div', { style: STYLE.presetList, role: 'radiogroup', 'aria-label': t('preset.title') },
           h(PresetCard, {
@@ -6366,9 +6377,6 @@ window.__ModuleLoader__.load({
               ? t(rowError.key, rowError.params)
               : null,
           }))) : null,
-        presetDraft === 'plugin' && shortcutsService !== null
-          ? h('p', { style: STYLE.note }, t('shortcuts.hint'))
-          : null,
         presetDraft === 'plugin' && error !== null
           ? h('p', { style: STYLE.error, role: 'alert' }, t(error.key, error.params))
           : null,
@@ -6391,6 +6399,14 @@ window.__ModuleLoader__.load({
             disabled: !dirty,
             onClick: save,
           }, t('button.save'))) : null,
+        h(SchemeLibrarySection, {
+          t,
+          draft,
+          draftDirty: dirty,
+          draftPreset: presetDraft,
+          targetRef: schemeTargetRef,
+          syncVersion: schemeSync,
+        }),
         h('div', { style: STYLE.sectionTitle }, t('sideChat.title')),
         h('p', {
           style: sideChatMode === null ? STYLE.sideChatMissing : STYLE.sideChatMode,

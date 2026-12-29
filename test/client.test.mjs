@@ -548,7 +548,7 @@ assert.deepEqual(Object.keys(zh).sort(), [
   'project.npm', 'project.npmLink', 'project.reveal',
   'row.ctrlEnter', 'row.enter', 'row.shiftEnter',
   'select.aria',
-  'shortcuts.disabled', 'shortcuts.fallback', 'shortcuts.hint', 'shortcuts.jump', 'shortcuts.title',
+  'shortcuts.disabled', 'shortcuts.fallback', 'shortcuts.jump', 'shortcuts.title',
   'sideChat.conflict', 'sideChat.follow', 'sideChat.limit',
   'sideChat.loading', 'sideChat.missing', 'sideChat.mode.enter', 'sideChat.mode.modEnter',
   'sideChat.rejected', 'sideChat.synced', 'sideChat.title', 'sideChat.unsupported',
@@ -561,6 +561,16 @@ assert.deepEqual(Object.keys(zh).sort(), [
 ].sort())
 assert.equal(zh['action.newline'], '换行', 'the action is called 换行, not 插入换行')
 assert.equal(zh['nav'], 'Enter 换行')
+assert.equal('shortcuts.hint' in zh, false, 'the recording hint paragraph was removed')
+assert.equal('shortcuts.hint' in en, false, 'the English recording hint paragraph was removed')
+assert.equal('schemes.state.empty' in zh, false, 'an empty scheme library shows no placeholder copy')
+assert.equal('schemes.state.empty' in en, false, 'an empty scheme library shows no English placeholder copy')
+for (const [key, value] of Object.entries(zh)) {
+  assert.equal(/[，。；：（）]/.test(value), false, `${key} uses half-width punctuation: ${value}`)
+  assert.equal(/[,;:](?=\S)/.test(value), false, `${key} has a space after punctuation: ${value}`)
+  assert.equal(/\)(?=[\u4e00-\u9fffA-Za-z0-9])/.test(value), false, `${key} has a space after a closing parenthesis: ${value}`)
+  assert.equal(value.endsWith('。'), false, `${key} has no sentence-final full stop: ${value}`)
+}
 
 // --- activation log --------------------------------------------------------
 const activeLog = logs.info.find(args => args[0] === '[dsh-enter-newline]' && args[1] === 'active')

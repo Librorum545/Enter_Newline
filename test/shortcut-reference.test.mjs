@@ -20,7 +20,7 @@ const SUMMARY_ATTR = 'data-dsh-enter-newline-summary'
 const LIVE_ATTR = 'data-dsh-enter-newline-live'
 const TITLE = '换行设置 (Enter-Newline)'
 const JUMP_LABEL = '点击跳转到插件设置页'
-const OFFLINE = '已打开设置，请查看「Enter 换行」'
+const OFFLINE = '已打开设置, 请查看「Enter 换行」'
 
 // --- React stand-in shared by the Settings page tests ----------------------
 const hooks = { index: 0, store: [], effects: new Set(), cleanups: [] }
@@ -581,8 +581,8 @@ const flattenHostDoc = config => ({
       { action: 'queue', label: '排队发送', keys: ['Ctrl/Cmd + Enter', 'Alt + S', 'Ctrl + Shift + L'] },
     ],
     disabled: [
-      { gesture: 'enter', label: 'Enter', text: '已停用（不换行、不发送）' },
-      { gesture: 'shiftEnter', label: 'Shift+Enter', text: '已停用（不换行、不发送）' },
+      { gesture: 'enter', label: 'Enter', text: '已停用 (不换行、不发送)' },
+      { gesture: 'shiftEnter', label: 'Shift+Enter', text: '已停用 (不换行、不发送)' },
     ],
   }, 'disabled originals are explicit status rows; their extras still carry the action; unused actions are omitted')
   await env.cleanup()
@@ -633,7 +633,7 @@ const flattenHostDoc = config => ({
       { action: 'newline', label: '换行', keys: ['Alt + Enter', 'Ctrl + Shift + Q', 'Ctrl/Cmd + Enter'] },
       { action: 'queue', label: '排队发送', keys: ['Shift + Enter'] },
     ],
-    disabled: [{ gesture: 'enter', label: 'Enter', text: '已停用（不换行、不发送）' }],
+    disabled: [{ gesture: 'enter', label: 'Enter', text: '已停用 (不换行、不发送)' }],
   })
   assert.equal(ref.dialog.querySelectorAll(`[${SUMMARY_ATTR}]`).length, 1)
 
@@ -933,7 +933,8 @@ const recordKey = (env, init) => {
   await flush()
   let tree = renderPage(env)
   assert.equal(recordButtons(tree).length, 3)
-  assert.ok(textOf(tree).includes('旧等价键不会自动回溯'), 'the page tells users that old extras are not retroactively re-checked')
+  assert.equal(textOf(tree).includes('新录制的等价键会同时检'), false, 'the recording hint paragraph was removed from the page')
+  assert.equal(textOf(tree).includes('旧等价键不会自动回溯'), false, 'the removed hint no longer mentions old extras')
 
   // Editable official command Ctrl+K.
   recordButtons(tree)[0].props.onClick()
